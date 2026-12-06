@@ -1,0 +1,6 @@
+/* what a plugin exports: tvh_decap_stages(), nothing else - also nothing of
+ * a library it is linked with statically (libdvbdab in dab.so) */
+{
+  global: tvh_decap_stages;
+  local: *;
+};

@@ -1,0 +1,142 @@
+# nip: a service of a DVB-NIP stream
+
+DVB-NIP (ETSI TS 103 876) sends files to multicast groups with FLUTE
+(RFC 6726): the playlists and segments of HLS presentations, a DVB-I service
+list that names them, their logos, and a content guide. `nip` takes the IP of
+such a stream (the datagrams of the MPE PID or the GSE stream it is in) and
+gives one service as a transport stream. A service is the FLUTE session its
+segments come in, and its address is the group and port of that session:
+`mpe pid=600 / nip 225.0.0.1:5001`.
+
+## Segments
+
+Segments of a TS go out as they are, by their numbers. MP4 fragments (video
+and audio in segments of their own; H.264, HEVC, AAC) become PES with the
+times of the fragments, in a TS with a PAT and a PMT of its own. Of several
+variants the one with the highest rate is taken, and kept.
+
+A segment goes out when it arrived complete and its playlist lists it. A
+service whose segments are encrypted (`EXT-X-KEY`) is found and reported,
+but not opened.
+
+## A segment that does not come
+
+A sender may leave out the segments of one variant for a while. This was
+seen with the highest variant of three, for up to 45 seconds, its playlist
+standing still for part of that time while the lower ones went on.
+
+With segments of a TS, the segment of the same number from another variant
+then goes out in its place, the next lower variant first. The variants show
+the same at the same time, in segments that start alike, so the stream goes
+on without a gap, only in another picture size for those seconds.
+
+- The choice is made when a later segment of any variant has arrived (the
+  sender is past that number), so it is one segment late. The segment taken
+  must start where the one before ended.
+- The continuity counters of the output are written anew, one per PID, so
+  they run on across a change of variant.
+- A number that no variant has is lost: it is counted and reported with what
+  became of it, and the continuity counters jump, so that a receiver sees
+  the gap. Numbers that jump ahead (no playlist has those in between) are
+  one such gap.
+- A presentation that starts anew (its numbers begin again) goes on with the
+  first segment that is there.
+- MP4 fragments have no such replacement yet.
+
+## Names
+
+The SDT the stage writes has the name and the provider of the entry of the
+service list whose manifest is the one of the session. A service the list
+has no such entry for is named by the comment that follows the address of
+its manifest in the service information file of the stream, where the
+operator wrote one, else by the directory of its manifest. Nothing is
+matched by the likeness of names.
+
+## Guide
+
+The content guide (TV-Anytime, named by the content guide manifest of the
+stream) is written as an EIT schedule of the service (PID 0x12, actual TS):
+
+- the events of its `serviceIDRef`, in each language a programme is
+  described in (four at most);
+- with the short and the long synopsis, and the genre where it is of the
+  DVB scheme (`urn:dvb:metadata:cs:ContentSubject`, the two nibbles of the
+  content descriptor);
+- events of a programme the document does not describe are left out;
+- the schedule starts today (UTC; its first segment is the first three hours
+  of today, as TS 101 211 has it). Events that ended before are left out,
+  and the sections are made anew when the day changes.
+
+The guide is one large file in a slow carousel (20 minutes a round where it
+was measured). It is put together from its symbols across all receivers of
+the plugin in the process, also beyond the life of one of them, and once it
+is complete it serves every service of the stream at once.
+
+## Logo
+
+The picture the service list names for the service goes to the host through
+`side()`, when the service is known and once more some segments later (a
+host may not have had the service the first time).
+
+## Probe
+
+A service is found as soon as its master playlist and a media playlist with
+segments have come, and found again when its name changes. The service list
+comes every few seconds, later than the playlists, and a host ends a probe
+that finds nothing new for a while.
+
+## File delivery tables
+
+An instance of a file delivery table is sent many times and read once. It is
+known again by its number together with the files it lists, not by its
+number alone: a sender that starts anew gives numbers it used before to other
+tables. (Its time of expiry changes with every sending, and is not looked
+at.)
+
+## Senders differ
+
+Two senders were seen, and both are read:
+
+- The master playlist of a presentation comes in the session of its
+  segments, or in a session of its own. A presentation is its master
+  playlist and the media playlists that names, wherever they come, and the
+  address of the service is the session with the segments of the variant
+  taken.
+- A file delivery table says how a file is cut (`FEC-OTI-...`), or leaves
+  that to the packets of the file (`EXT_FTI`), as it does the length of a
+  compressed file it gives no `Transfer-Length` for.
+- A file is one source block, or several (RFC 5052, 9.1).
+- The TOI has 16 bits or 48.
+- A stream has one service list or several. A list gives the manifest of a
+  service in a `URI` element, or as the text of its
+  `IdentifierBasedDeliveryParameters`.
+- The schedules of the guide refer to a service by its
+  `ContentGuideServiceRef`, or by its `UniqueIdentifier` where it has none.
+- The content guide manifest names a document, or the directory its
+  documents are in (and a document may be sent with a gzip content
+  encoding).
+
+## What the stream cannot tell
+
+FLUTE numbers the symbols of a file, not the files of a session, and the IP
+identification of the sender is no counter: a file that is never sent leaves
+no gap in any number. Whether something was lost on the way to the stage,
+the `mpe` stage counts (the continuity of the PID, the CRC-32 of each
+section); that a segment is missing, the playlist tells.
+
+## Limits
+
+- No presentation without a master playlist (a media playlist alone as the
+  manifest).
+- No DASH.
+- No FLUTE session with a FEC code.
+- A service whose list entry names another manifest than the one that is
+  sent is not linked to that entry (no logo, no guide).
+
+## The code
+
+`plugins/nip` needs zlib (for a FLUTE content encoding) and nothing else. Its
+parts stand on their own: `flute.c` the receiver, `hls.c` the playlists,
+`mp4.c` the fragments, `guide.c` TV-Anytime and the EIT, `nipstore.c` the
+files kept for all receivers. `test/mknip.py` makes a small stream of all of
+that for the tests.

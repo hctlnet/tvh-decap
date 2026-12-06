@@ -1,0 +1,156 @@
+# The stages
+
+What each stage takes and gives, the address it is opened with, and what its
+probe finds. How stages and a host work together is described in
+[interface.md](interface.md). `ext` and `nip` have pages of their own:
+[ext.md](ext.md) and [nip.md](nip.md).
+
+| Stage | Turns | Address | Its probe finds |
+| --- | --- | --- | --- |
+| `bbf-ts` | GS into TS | `stream=<n>`, empty for a single stream | the streams whose frames carry TS packets |
+| `gse` | GS into IP | `stream=<n>`, empty for a single stream | the streams that carry GSE, and what is in them |
+| `mpe` | TS into IP | `pid=<n>` | the PIDs with datagram sections, and what is in them |
+| `udp-ts` | IP into TS | `<group>:<port>` | the IPv4 multicast groups that carry a TS: plain, after RTP, or after a header of the sender (this takes two datagrams in a row with a header of the same length: a single one may be a piece of a TS file sent in pieces) |
+| `rtp-mpa` (plugin) | IP into TS | `<group>:<port>` | the groups with MPEG audio in RTP (payload type 14), or with AAC in RTP, as ADTS frames or as an LATM audio sync stream (with a dynamic payload type, and time stamps at the sampling frequency or at 90 kHz) |
+| `sap` (plugin) | names only | - | session announcements (SAP with an SDP description) beside the streams of a sender of radio feeds, each naming a stream by its PID (`a=X-PID:`), group and port. Nothing is unpacked: the probe passes the name to the host (`DECAP_FOUND_NAME`), the host gives it to the sub-mux of that stream and passes it to the stage that makes it (`info()`, `"name"`), and `rtp-mpa` names the service of its TS with it |
+| `t2mi` (plugin) | TS into GS | `pid=<n>` | the PIDs with T2-MI packets; each frame belongs to the stream of its PLP (with one PLP, to the single stream, as its MATYPE says) |
+| `pid-ts` (plugin) | TS into TS | `pid=<n>[;biss=<key>]` | the PIDs whose payload is another TS, 256 of its packets in a row; `biss` descrambles the PID first (see below) |
+| `dab-edi` (plugin) | IP into TS | `<group>:<port>` | the groups with a DAB ensemble (EDI), with its label and services |
+| `dab-eti` (plugin) | TS into TS | `pid=<n>;pad=<n>;bit=<n>;inv=<0\|1>` | the PIDs with a DAB ensemble as ETI-NA, and how it sits in them |
+| `dab-tsni` (plugin) | TS into TS | `pid=<n>` | the PIDs with a DAB ensemble as TS NI |
+| `ext` (plugin) | IP into TS | `<group>:<port>;cmd=<name>` | the groups whose datagrams match the format of a command ([ext.md](ext.md)) |
+| `nip` (plugin) | IP into TS | `<group>:<port>` | the services of a DVB-NIP stream: the FLUTE sessions with an HLS presentation, each named as the service list of the stream names it |
+
+## Chains
+
+`t2mi` leads from a PID back to GS, and a `bbf-ts` after it gives the TS of a
+PLP. It is the same stage as for an input stream of a multistream
+transponder. Where the T2-MI is carried in such an input stream, the chain
+has three stages: `bbf-ts stream=5 / t2mi pid=4096 / bbf-ts stream=0`.
+
+## GS input: frames, gaps and the Neumo driver
+
+A source of GS must say when a frame was lost, with `DECAP_UNIT_GAP` on the
+next frame of that stream. `bbf-ts` then drops the user packet it had begun,
+and `gse` a GSE-HEM packet. Without this, one of the comparison tests
+([testing.md](testing.md)) differed by one packet.
+
+`src/gs_source.c` is such a source, for a host to use. It takes the packets
+of the Neumo driver and gives the frames as units, each with its stream and
+that flag.
+
+- The packets of a frame are numbered from 1. A packet that does not follow
+  the one before ends the frame begun: that frame goes out cut short at the
+  loss (what arrived of it is intact) and is not joined to the next frame.
+  The continuity counter of the PID is no help, because the driver sends it
+  out of order.
+- The frame cut short counts as the frame lost, which the gap on the next
+  frame reports. A stage counts that gap and no error for the cut frame
+  besides: `bbf-ts` skips it, and `gse` takes the complete packets in it and
+  looks for no checksum of the frame at its end.
+- A single stream gets a gap after any loss, also after a frame of which
+  only later packets came, or whose first packet came with a broken header.
+
+The source also knows the carriers that signal multistream but whose stream
+number counts the frames: some generic continuous ACM carriers, where the
+number goes up with every frame, by one, or by six where only the most
+robust frames decode. Such a carrier has no input streams. The source tells
+it from the first 256 steps from frame to frame: nearly all forward, 64
+different values or more, and back once at most. A real multistream repeats
+its few streams instead, or steps back with each round through them. From
+then on the source gives the frames as those of a single stream; without
+this a probe finds 256 streams in such a carrier, or 128. Both kinds are
+among the test cases.
+
+One rule, `bbframe_kind()`, decides whether a frame carries TS packets or
+GSE, for the probes and the stages alike. In normal mode `bbf-ts` checks the
+CRC-8 of each user packet of a packetized stream (it is in the first byte of
+the next one): a packet waits for it, and gets the transport error indicator
+when it is wrong. Such a packet is part of the output of `bbf-ts`, not of its
+errors: a host counts it as it counts TEI.
+
+## GSE frames with a checksum of their own
+
+A sender may end the data field of every frame with a CRC-32 of what stands
+before it in the data field (CRC-32/MPEG-2, as that of a GSE PDU). The
+standard has no such checksum; a hub with ACM on 36E uses one (11520.8 H).
+
+`gse` checks the last four bytes of each data field against the rest, and
+cuts them off where they are that checksum. Once eight frames in a row had
+it, the stream is taken to have it: a frame whose checksum is wrong is then
+dropped and counted as an error. After 32 wrong ones in a row the stream is
+taken not to have it any more. The stage reports such a stream once in the
+log of the host. A stream without such checksums is read as usual.
+
+## What a find of `gse` and `mpe` says
+
+The info of a find of `gse` or `mpe` is the line Tvheadend shows as the
+content of a carrier: the multicast groups by what they carry, broadcast,
+unicast by protocol, and the other protocol types of GSE, for example
+`multicast 2.2 Mbit/s, 2 groups (2 edi)`. Rates need a clock of the host
+(`now_us`); without one, as in `decap-run`, the line gives amounts.
+
+A PID whose sections are scrambled, or whose datagrams are no IP, is a find
+too, with that as its info: there is nothing below it, and the user sees
+why.
+
+## pid-ts: a TS piped in a PID, and BISS
+
+`pid-ts` unpacks a TS piped in a PID (data piping, EN 301 192), which
+Tvheadend handles with its T2-MI type. No carrier with such a stream was at
+hand, so the stage is tested with streams that `test/mkpipe.py` made from
+real ones, a clean and a lossy one. Its probe wants many packets in a row,
+because a TS in UDP in the MPE sections of a PID has seven in a row in every
+datagram.
+
+A stream whose PMT entry has the data broadcast id of data piping (0x0001) is
+assigned to the stage from the PMT, whatever its stream type: a host looks at
+a scrambled one through its service, which is where the key is. Hispasat 30W
+12631 V does not set that id.
+
+A `biss=<key>` field descrambles the PID before it is unpacked. Hispasat 30W
+12631 V carries three such services (BISS, CAID 0x2600, stream type 0x90).
+
+- BISS-1 is DVB-CSA with a static key and no ECM. The operator of the feed
+  shares the key, and the stage is given it: the 12 hex digits of the
+  session word (the check bytes are computed), or the 16 of the whole
+  control word.
+- The probe never finds a scrambled PID, since it has no key. The host opens
+  the stage with the key for a service whose key it knows.
+- Descrambling uses libdvbcsa, built with the plugin. The key is never
+  logged.
+- Breaking a key is no part of this.
+
+## DAB
+
+The three DAB stages are one plugin, `plugins/dab`, built on libdvbdab with
+`make DVBDAB=<the prefix libdvbdab is installed in>`. Apart from libdvbdab it
+needs nothing but libc. The TS of an ensemble is what libdvbdab makes of it,
+and its services are the services of that TS.
+
+The probe of `dab-eti` and `dab-tsni` is the scanner of the library. To find
+the same in a capture however fast it is read, it needs a scanner that works
+without a clock (libdvbdab 2.9.1 or later, `DVBDAB_HAVE_SCANNER_NO_CLOCK`).
+With an older library the plugin still builds, but may miss an ensemble.
+Before 2.9.1 the library also read the padding of an ETI-NA stream wrong at
+some of the places where a stream can start; the tests here found that.
+
+DAB+ audio has 960 samples a frame. ADTS cannot say that (a player then
+plays it 6.7 % too slow), and few players decode it right from LATM.
+
+- Where libdvbdab was built with its transcoder, the DAB stages turn it into
+  AAC-LC, for the services someone takes (the host tells them with
+  `out_pids()`). Where it was not, they leave it in ADTS and tell the host
+  once.
+- A field of the address, `aac=adts`, `aac=latm` or `aac=lc`, can choose.
+  It is an option of the stage (`decap_stage_t.options`), not part of what
+  the stream is: a probe reports the address without it, and a host
+  identifies the stream by its address without such fields
+  (`decap_addr_identity()`). A chain that got the field stays the sub-mux it
+  was, and a scan makes no second one beside it.
+
+What libdvbdab logs, its errors and warnings, goes to the log of the host.
+
+The DAB stages take their counters from libdvbdab
+(`dvbdab_streamer_get_stats()`, 2.5.0 or later; without it they have no
+`stats()`).
