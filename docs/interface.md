@@ -143,7 +143,8 @@ find alone: the ensemble is found at the chain of both stages.
 ### Options in an address
 
 A field of an address may be an option of the stage rather than part of what
-the stream is (`decap_stage_t.options`; the `aac=` of the DAB stages is one).
+the stream is (`decap_stage_t.options`; the `aac=` of the DAB stages and the `format=` of
+`nip` are such).
 A probe reports addresses without such fields, and a host identifies a
 stream by its address without them (`decap_addr_identity()`). A chain that
 was given an option therefore stays the same sub-mux. See

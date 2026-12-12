@@ -19,7 +19,7 @@ probe finds. How stages and a host work together is described in
 | `dab-eti` (plugin) | TS into TS | `pid=<n>;pad=<n>;bit=<n>;inv=<0\|1>` | the PIDs with a DAB ensemble as ETI-NA, and how it sits in them |
 | `dab-tsni` (plugin) | TS into TS | `pid=<n>` | the PIDs with a DAB ensemble as TS NI |
 | `ext` (plugin) | IP into TS | `<group>:<port>;cmd=<name>` | the groups whose datagrams match the format of a command ([ext.md](ext.md)) |
-| `nip` (plugin) | IP into TS | `<group>:<port>` | the services of a DVB-NIP stream: the FLUTE sessions with an HLS presentation, each named as the service list of the stream names it |
+| `nip` (plugin) | IP into TS | `<group>:<port>` | the services of a DVB-NIP stream: the FLUTE sessions with an HLS or MPEG-DASH presentation, each named as the service list of the stream names it (option `format=dash`: DASH of a service that comes as both) |
 
 ## Chains
 

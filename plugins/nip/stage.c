@@ -20,9 +20,11 @@
 /*
  * nip: a service of a DVB-NIP stream (ETSI TS 103 876) as a transport
  * stream. The stream is IP: files sent with FLUTE to multicast groups - the
- * playlists and segments of HLS presentations, a service list that names
- * them, their logos. A service is the FLUTE session its segments come in;
- * address: its group and port, "a.b.c.d:port".
+ * playlists and segments of HLS presentations or the manifests (MPD) and
+ * segments of MPEG-DASH ones, a service list that names them, their logos.
+ * A service is the FLUTE session its segments come in; address: its group
+ * and port, "a.b.c.d:port" - with the option "format=dash" a service that
+ * comes as both is taken as DASH (else as HLS).
  */
 
 #include "stage_util.h"
@@ -136,8 +138,15 @@ nip_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
   nip_stage_t *s;
   uint32_t group;
   uint16_t port;
+  char where[64];
+  char format[16];
 
-  if (!decap_addr_group(address, &group, &port) || port == 0)
+  /* the group and port, before the options ("format=dash") */
+  snprintf(where, sizeof(where), "%.*s", (int)strcspn(address, ";"), address);
+  if (!decap_addr_group(where, &group, &port) || port == 0)
+    return NULL;
+  if (decap_addr_text(address, "format", format, sizeof(format)) && strcmp(format, "dash") &&
+      strcmp(format, "hls"))
     return NULL;
   if ((s = calloc(1, sizeof(*s))) == NULL)
     return NULL;
@@ -148,6 +157,7 @@ nip_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
     free(s);
     return NULL;
   }
+  nip_set_dash(s->nip, decap_addr_text(address, "format", format, sizeof(format)) && !strcmp(format, "dash"));
   return s;
 }
 
@@ -190,6 +200,9 @@ static const decap_stage_t decap_stage_nip = {
   /* a playlist and a whole segment come first */
   .start_ms    = 20000,
   .stats       = nip_stage_stats,
+  /* of a service that comes as HLS and as MPEG-DASH: "format=dash" takes
+   * DASH, "format=hls" (or none) HLS */
+  .options     = "format",
 };
 
 static const decap_stage_t *const nip_stages[] = { &decap_stage_nip, NULL };

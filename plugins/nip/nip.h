@@ -25,7 +25,7 @@
 
 /*
  * DVB-NIP (ETSI TS 103 876) as it is received: the IP datagrams of a NIP
- * stream in; the services it carries as HLS presentations found (a probe),
+ * stream in; the services it carries as HLS or MPEG-DASH presentations found (a probe),
  * or one of them out as a transport stream. A service is told by the
  * multicast group and port of the FLUTE session its segments come in.
  */
@@ -49,6 +49,10 @@ typedef struct nip_ops {
  * and again when it is called something else (its name comes later) */
 nip_t *nip_create ( const nip_ops_t *ops, void *opaque, uint32_t group, uint16_t port );
 void nip_destroy ( nip_t *n );
+
+/* run: of a presentation that comes as HLS and as MPEG-DASH, DASH is taken
+ * (not HLS, which is taken else) */
+void nip_set_dash ( nip_t *n, int dash );
 
 /* an IPv4 datagram of the stream */
 void nip_datagram ( nip_t *n, const uint8_t *d, size_t len );

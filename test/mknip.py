@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
+"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
 stream (ETSI TS 103 876), for tests: files sent with FLUTE (RFC 6726, no FEC code) to multicast groups.
 
   224.0.23.14:3937   the announcement: a DVB-I service list of three services, the service information file (with
@@ -35,6 +35,11 @@ playlists ("v/v-1.m4s", "v/init.mp4"), as SES does it on 19.2E. "same-audio" nam
 video of Two as the address of its audio rendition too, "same-segments" lists the segments of its video in the
 playlist of its audio.
 
+"dash" sends Two as MPEG-DASH instead: its MPD (http://dvb.gw/b/manifest.mpd, a representation "v" of the video and "a"
+of the audio, segment templates with $RepresentationID$ and $Number$: "v/v-1.m4s", "v/vinit.mp4") and the
+segments, no playlist; the service list names the MPD for Two. "dash-both" sends Two as both, HLS and DASH, the
+same segments (as SES does it on 19.2E).
+
 "split" is another stream, as another sender makes it:
 
   224.0.23.14:3937   the announcement: two service lists of a service each, which name the manifest as the text of
@@ -63,6 +68,8 @@ stall = "stall" in sys.argv[3:]
 restart = "restart" in sys.argv[3:]
 renumber = "renumber" in sys.argv[3:]
 subdir = "subdir" in sys.argv[3:]
+dash = "dash" in sys.argv[3:]
+dash_both = "dash-both" in sys.argv[3:]
 logo = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000400000002008060000001234") + bytes(range(64))
 for a in sys.argv[3:]:
     if a.startswith("logo="):
@@ -266,6 +273,7 @@ def media(first, count, name, extra="", init=None):
 
 
 M3U = "application/vnd.apple.mpegurl"
+DASHT = "application/dash+xml"
 TS = "video/mp2t"
 MP4 = "video/mp4"
 
@@ -346,7 +354,8 @@ if "split" in sys.argv[3:]:
 def service(uid, name, manifest, guide, logo_url=None):
     s = '<Service version="1"><UniqueIdentifier>%s</UniqueIdentifier>' % uid
     s += ('<ServiceInstance priority="1"><OtherDeliveryParameters><UriBasedLocation contentType="%s">'
-          '<URI>%s</URI></UriBasedLocation></OtherDeliveryParameters></ServiceInstance>' % (M3U, manifest))
+          '<URI>%s</URI></UriBasedLocation></OtherDeliveryParameters></ServiceInstance>' %
+          (DASHT if manifest.endswith(".mpd") else M3U, manifest))
     s += '<ServiceName xml:lang="fr">%s (fr)</ServiceName><ServiceName xml:lang="en">%s</ServiceName>' % (name, name)
     s += '<ProviderName>Test &amp; Co</ProviderName>'
     if logo_url:
@@ -358,7 +367,8 @@ def service(uid, name, manifest, guide, logo_url=None):
 service_list = ('<?xml version="1.0" encoding="UTF-8"?><ServiceList xmlns="urn:dvb:metadata:servicediscovery:2024" version="1">'
                 '<Name>Test</Name><ProviderName>Test</ProviderName>' +
                 service("tag:test,2026:1", "One", "http://dvb.gw/a/index.m3u8", "tag:test,2026:one", "http://dvb.gw/logos/one.png") +
-                service("tag:test,2026:2", "Two", "http://dvb.gw/old/two.m3u8", "tag:test,2026:two") +
+                service("tag:test,2026:2", "Two", "http://dvb.gw/b/manifest.mpd" if dash else "http://dvb.gw/old/two.m3u8",
+                        "tag:test,2026:two") +
                 service("tag:test,2026:3", "Three", "http://dvb.gw/c/index.m3u8", "tag:test,2026:three") +
                 '</ServiceList>').encode()
 # (the list has another manifest for Two than the one that is sent: the note of the service information on the
@@ -431,6 +441,15 @@ b_master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANG
 if "same-audio" in sys.argv[3:]:
     b_master = b_master.replace(b'URI="a.m3u8"', b'URI="v.m3u8"')
 c_master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nmedia.m3u8\n'.encode()
+TMPL = 'media="$RepresentationID$/$RepresentationID$-$Number$.m4s" initialization="$RepresentationID$/$RepresentationID$init.mp4"'
+b_mpd = ('<?xml version="1.0" encoding="UTF-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" '
+         'profiles="urn:dvb:dash:profile:dvb-dash:2014" minimumUpdatePeriod="PT1S"><Period id="0" start="PT0S">'
+         '<AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate %s startNumber="1" duration="25000" '
+         'timescale="25000"/><Representation id="v" bandwidth="1500000" width="640" height="360" codecs="avc1.42c01e"/>'
+         '</AdaptationSet><AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">'
+         '<Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/><SegmentTemplate %s startNumber="1" '
+         'duration="48128" timescale="48000"/><Representation id="a" bandwidth="128000" codecs="mp4a.40.2"/>'
+         '</AdaptationSet></Period></MPD>' % (TMPL, TMPL)).encode()
 KEY = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYID=0x00000000000000000000000000000001\n'
 
 for n in range(1, 10):
@@ -486,13 +505,17 @@ for n in range(1, 10):
     if restart and "prompt" in sys.argv[3:] and 6 <= n < 9:
         a.send([(u, M3U, media(n - 6, 2, rname)) for u in ("http://dvb.gw/a/v/media.m3u8", "http://dvb.gw/a/low/media.m3u8")])
     # Two: video and audio beside each other; what their initialisation says comes with them
-    vd, ad = ("v/", "a/") if subdir else ("", "")
+    vd, ad = ("v/", "a/") if subdir or dash or dash_both else ("", "")
     files = [("http://dvb.gw/b/index.m3u8", M3U, b_master),
              ("http://dvb.gw/b/v.m3u8", M3U, media(max(n - 2, 0), 2 if n > 1 else 1, vd + "v-%d.m4s", init=vd + "vinit.mp4")),
              ("http://dvb.gw/b/a.m3u8", M3U, media(max(n - 2, 0), 2 if n > 1 else 1,
                                                     (vd + "v-%d.m4s") if "same-segments" in sys.argv[3:] else (ad + "a-%d.m4s"),
                                                     init=ad + "ainit.mp4")),
              ("http://dvb.gw/b/" + vd + "vinit.mp4", MP4, mp4_init(True)), ("http://dvb.gw/b/" + ad + "ainit.mp4", MP4, mp4_init(False))]
+    if dash:
+        files = files[3:]
+    if dash or dash_both:
+        files.insert(0, ("http://dvb.gw/b/manifest.mpd", DASHT, b_mpd))
     if n < 4:
         files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % n, MP4, mp4_segment(True, n)),
                   ("http://dvb.gw/b/" + ad + "a-%d.m4s" % n, MP4, mp4_segment(False, n))]
