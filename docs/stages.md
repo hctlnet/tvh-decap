@@ -19,7 +19,7 @@ probe finds. How stages and a host work together is described in
 | `dab-eti` (plugin) | TS into TS | `pid=<n>;pad=<n>;bit=<n>;inv=<0\|1>` | the PIDs with a DAB ensemble as ETI-NA, and how it sits in them |
 | `dab-tsni` (plugin) | TS into TS | `pid=<n>` | the PIDs with a DAB ensemble as TS NI |
 | `ext` (plugin) | IP into TS | `<group>:<port>;cmd=<name>` | the groups whose datagrams match the format of a command ([ext.md](ext.md)) |
-| `nip` (plugin) | IP into TS | `<group>:<port>` | the services of a DVB-NIP stream: the FLUTE sessions with an HLS presentation, each named as the service list of the stream names it |
+| `nip` (plugin) | IP into TS | `<group>:<port>` | the services of a DVB-NIP stream: the FLUTE sessions with an HLS or MPEG-DASH presentation, each named as the service list of the stream names it (option `format=dash`: DASH of a service that comes as both); the carriers its network information file describes, told only (`DECAP_FOUND_CARRIER`) |
 
 ## Chains
 
@@ -89,6 +89,13 @@ content of a carrier: the multicast groups by what they carry, broadcast,
 unicast by protocol, and the other protocol types of GSE, for example
 `multicast 2.2 Mbit/s, 2 groups (2 edi)`. Rates need a clock of the host
 (`now_us`); without one, as in `decap-run`, the line gives amounts.
+
+A stream of DVB-NIP says what it is: its NIP Actual Carrier Information
+(ETSI TS 103 876 8.7, the header extension EXT_NACI of the LCT packets of TSI
+1 to the announcement channel) - the line begins with it,
+`DVB-NIP SES: network 1, carrier 1045, link 1, service 0; multicast ...`
+(with MPE the network is the original network id, the carrier the transport
+stream id, the service the one with the MPE).
 
 A PID whose sections are scrambled, or whose datagrams are no IP, is a find
 too, with that as its info: there is nothing below it, and the user sees

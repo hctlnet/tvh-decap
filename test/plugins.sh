@@ -403,6 +403,9 @@ $NIP --probe $T/nip.ts > $T/nip.probe 2> $T/nip.probe.err
 ok "nip: the probe finds the services by the group and port of their session, and what they are" "$(grep -c "nip 225.0.0.1:5001 -> TS: .*; HLS 1280x720, 2.0 Mbit/s, TS segments, more variants$" $T/nip.probe) $(grep -c "nip 225.0.0.1:5002 -> TS: .*; HLS 640x360, 1.5 Mbit/s, MP4 fragments$" $T/nip.probe)" "1 1"
 ok "nip: a service whose segments are encrypted is told only" "$(grep -c "nip 225.0.0.1:5003 -> TS: told only; HLS 640x360, 1.0 Mbit/s, TS segments, encrypted$" $T/nip.probe)" "1"
 ok "nip: no other stage takes the sessions for something else" "$(grep -c -- "-> TS" $T/nip.probe)" "3"
+python3 test/mknip.py $T/nip-nif.ts 600 nif
+$NIP --probe $T/nip-nif.ts > $T/nipn.probe 2> /dev/null
+ok "nip: the carriers of the network information are told only, as they are described (MPE in a service, GSE in an input stream, another network)" "$(grep " carrier=" $T/nipn.probe | sed 's/^ *//' | tr '\n' '|')" "nip carrier=11000000V:3 -> TS: told only; DVB-NIP carrier: DVB-S2 11000.000 MHz V 27.5 MS/s 8PSK 3/4, MPE in service 3 of onid 1 tsid 7|nip carrier=12000000H-5 -> TS: told only; DVB-NIP carrier: DVB-S2X 12000.000 MHz H 30.0 MS/s, GSE in input stream 5|nip carrier=11500000V -> TS: told only; DVB-NIP carrier: DVB-S2X 11500.000 MHz V 20.0 MS/s, GSE in input stream 0, of another network|"
 mkdir -p $T/nipside
 $NIP --side $T/nipside $T/nip.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1.ts 2> $T/nip1.err
 ok "nip: segments of a TS go out in the order of the playlist, from the first that came whole" "$(python3 test/tsinfo.py $T/nip1.ts marks)" "2:40 3:40 4:40 5:40 6:40 7:40 8:40"
@@ -492,5 +495,18 @@ ok "nip: room for a file that takes its shape is made by giving up one that hold
 python3 test/mknip.py $T/nip-over.ts 600 split oversize
 $NIP $T/nip-over.ts mpe pid=600 nip 226.0.0.1:6003 > $T/nipo.ts 2> $T/nipo.err
 ok "nip: a file whose table does not say its length is given up when its packets say more than a file of its kind may have, before it takes room: nothing else is" "$(python3 test/tsinfo.py $T/nipo.ts marks) / $(told nip $T/nipo.err)" "2:40 3:40 4:40 5:40 6:40 7:40 8:40 / 893 in, 315 out, 0 lost, 0 errors, 0 resyncs"
+# nip and MPEG-DASH: Two as an MPD and its segments only (test/mknip.py dash), and as both HLS and DASH (dash-both)
+python3 test/mknip.py $T/nip-dash.ts 600 dash
+$NIP --probe $T/nip-dash.ts > $T/nipd.probe 2> /dev/null
+ok "nip: the probe finds a service of DASH by the session of its segments, which their template tells" "$(grep -c "nip 225.0.0.1:5002 -> TS: .*; DASH 640x360, 1.5 Mbit/s, MP4 fragments$" $T/nipd.probe)" "1"
+$NIP $T/nip-dash.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipd.ts 2> $T/nipd.err
+ok "nip: ... and makes PES of its representations as of the renditions of HLS, named as the service list names its MPD" "$(python3 test/tsinfo.py $T/nipd.ts pes) / $(grep -c "nip: Two, DASH variant 640x360 1.5 Mbit/s of 1, audio in segments of its own" $T/nipd.err)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts / 1"
+python3 test/mknip.py $T/nip-both.ts 600 dash-both
+$NIP --probe $T/nip-both.ts > $T/nipb.probe 2> /dev/null
+ok "nip: a service that comes as HLS and as DASH in one session is one, told as HLS and the other said" "$(grep -c "nip 225.0.0.1:5002 -> TS: .*; HLS 640x360, 1.5 Mbit/s, MP4 fragments, also as DASH$" $T/nipb.probe) $(grep -c "nip 225.0.0.1:5002" $T/nipb.probe)" "1 1"
+$NIP $T/nip-both.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipb1.ts 2> $T/nipb1.err
+$NIP $T/nip-both.ts mpe pid=600 nip "225.0.0.1:5002;format=dash" > $T/nipb2.ts 2> $T/nipb2.err
+ok "nip: ... a run takes HLS of it, and DASH with format=dash - the same access units" "$(grep -oE ", (HLS|DASH) variant" $T/nipb1.err | tail -1 | grep -oE "HLS|DASH") $(grep -oE ", (HLS|DASH) variant" $T/nipb2.err | tail -1 | grep -oE "HLS|DASH") / $(python3 test/tsinfo.py $T/nipb1.ts pes) / $(python3 test/tsinfo.py $T/nipb2.ts pes)" "HLS DASH / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
+ok "nip: a format that is neither hls nor dash is refused" "$($NIP $T/nip-both.ts mpe pid=600 nip "225.0.0.1:5002;format=mp4" 2>&1 >/dev/null | grep -c "does not open at")" "1"
 ok "nip: an address that is no group and port is refused" "$($NIP $T/nip.ts mpe pid=600 nip nonsense 2>&1 >/dev/null | grep -c "the stage 'nip' does not open at 'nonsense'")" "1"
 rm -rf $T; exit $rc

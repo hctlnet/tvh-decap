@@ -109,6 +109,43 @@ typedef struct decap_unit {
                                * only then (a plugin built before it was
                                * added does not have it) */
 
+#define DECAP_FOUND_CARRIER 16 /* no stream of the input: a carrier of the
+                                * broadcast network, as the input describes it
+                                * (the NIF of DVB-NIP, ETSI TS 103 876 8.4.2,
+                                * as a NIT does it) - the field carrier says
+                                * it, and a host reads it only then. Always
+                                * with DECAP_FOUND_TOLD: a host built before it
+                                * lists it and makes nothing of it. address: a
+                                * key of the carrier, no stage opens it
+                                * ("carrier=12441000V", "-<stream>" behind it
+                                * for an input stream, ":<sid>" for a service
+                                * with MPE); label: its provider */
+
+/* a carrier a stage tells (DECAP_FOUND_CARRIER): what a tuner needs for it,
+ * as far as the input says it */
+typedef struct decap_carrier {
+  const char *system;     /* "DVB-S", "DVB-S2", "DVB-S2X", "DVB-T2" */
+  int         orbital;    /* satellite: tenths of a degree, east positive;
+                           * DECAP_ORBITAL_NONE not said */
+  uint32_t    frequency;  /* kHz */
+  char        polarisation; /* 'H', 'V', 'L', 'R'; 0 not said */
+  uint32_t    symbol_rate;  /* symbols a second; 0 not said */
+  const char *modulation; /* "QPSK", "8PSK", "16APSK", "32APSK"; NULL not said */
+  const char *fec;        /* "3/4", "9/10"; NULL not said */
+  int         rolloff;    /* percent: 5, 10, 15, 20, 25, 35; 0 not said */
+  int         stream;     /* the input stream (ISI) or PLP; -1 none (a single one) */
+  int         pls_code;   /* the scrambling sequence index (gold code); -1 not said */
+  int         ts_ids;     /* onid, tsid and sid are those of a transport stream:
+                           * the stream is MPE in a service of it */
+  uint16_t    onid;
+  uint16_t    tsid;
+  uint16_t    sid;
+  int         actual;     /* of the network the input is part of; 0 another
+                           * network it names */
+} decap_carrier_t;
+
+#define DECAP_ORBITAL_NONE (-32768)
+
 /* what a probe found in its input */
 typedef struct decap_found {
   const char *address;    /* for open(): "pid=512", "stream=1", "239.1.2.3:1234";
@@ -123,6 +160,8 @@ typedef struct decap_found {
    * "rtp-ts", "edi", "rtcp", "tellicast"; "dvb-nip": a DVB-NIP stream (it
    * has the announcement channel of ETSI TS 103 876, whatever its share) */
   const char *content;
+  /* with DECAP_FOUND_CARRIER: the carrier (valid during the call only) */
+  const decap_carrier_t *carrier;
 } decap_found_t;
 
 /* what a stage has beside its stream: for now the logo of a service of the

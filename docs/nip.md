@@ -1,8 +1,9 @@
 # nip: a service of a DVB-NIP stream
 
 DVB-NIP (ETSI TS 103 876) sends files to multicast groups with FLUTE
-(RFC 6726): the playlists and segments of HLS presentations, a DVB-I service
-list that names them, their logos, and a content guide. `nip` takes the IP of
+(RFC 6726): the playlists and segments of HLS presentations or the manifests
+(MPD) and segments of MPEG-DASH ones, a DVB-I service list that names them,
+their logos, and a content guide. `nip` takes the IP of
 such a stream (the datagrams of the MPE PID or the GSE stream it is in) and
 gives one service as a transport stream. A service is the FLUTE session its
 segments come in, and its address is the group and port of that session:
@@ -78,10 +79,40 @@ The picture the service list names for the service goes to the host through
 `side()`, when the service is known and once more some segments later (a
 host may not have had the service the first time).
 
+## MPEG-DASH
+
+An MPD (ISO/IEC 23009-1, the DVB profile of ETSI TS 103 285) is read as a
+master playlist: the video representations of its first period are its
+variants (the audio ones, when it has no video), the audio representations
+its audio renditions, each known by the address of the MPD with `#` and its
+id behind it. Over FLUTE the segments come as files and are not asked for, so
+the list of a representation is what the file delivery tables told so far:
+a file whose address the segment template of a representation makes
+(`$RepresentationID$`, `$Bandwidth$`, `$Number$` or `$Time$`) is one of its
+segments, and the number (or time) in the address is its place. From there
+on a representation goes the way of a media playlist of HLS.
+
+A service that comes as both, HLS and DASH of the same segments in one
+session (SES on 19.2E sends each of its services so), is one service: a probe
+tells it as HLS and says that it comes as DASH too, and a run takes HLS -
+with the option `format=dash` in the address (`nip 224.0.48.21:48021;format=dash`)
+it takes DASH. Which of the two is seen first is by chance: the kind asked
+for takes the place of the other one as long as nothing went out.
+
 ## Probe
 
-A service is found as soon as its master playlist and a media playlist with
-segments have come, and found again when its name changes. The service list
+A service is found as soon as its master playlist (or MPD) and a media
+playlist with segments (or a segment of a representation) have come, and
+found again when its name changes.
+
+A probe also tells the carriers the network information file of the stream
+describes (ETSI TS 103 876 8.4.2: the NIP streams of the network, with their
+delivery parameters - those of DVB-S2, DVB-S2X and DVB-T2), each as a find
+with `DECAP_FOUND_CARRIER` that is told only, and again when it is described
+otherwise: `carrier=12441000V` with the line "DVB-NIP carrier: DVB-S2X
+12441.000 MHz V 27.5 MS/s, GSE in input stream 0". A stream in MPE gives the
+ids of its transport stream and its service (`carrier=12206980H:17702`), one
+of another network than the stream's own says so. The service list
 comes every few seconds, later than the playlists, and a host ends a probe
 that finds nothing new for a while.
 
@@ -128,7 +159,8 @@ section); that a segment is missing, the playlist tells.
 
 - No presentation without a master playlist (a media playlist alone as the
   manifest).
-- No DASH.
+- Of DASH, the first period and segment templates only (no SegmentList, no
+  SegmentBase); no subtitles (of HLS or of DASH).
 - No FLUTE session with a FEC code.
 - A service whose list entry names another manifest than the one that is
   sent is not linked to that entry (no logo, no guide).
@@ -137,6 +169,7 @@ section); that a segment is missing, the playlist tells.
 
 `plugins/nip` needs zlib (for a FLUTE content encoding) and nothing else. Its
 parts stand on their own: `flute.c` the receiver, `hls.c` the playlists,
+`dash.c` the MPD,
 `mp4.c` the fragments, `guide.c` TV-Anytime and the EIT, `nipstore.c` the
 files kept for all receivers. `test/mknip.py` makes a small stream of all of
 that for the tests.

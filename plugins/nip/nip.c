@@ -20,6 +20,7 @@
 #include "nip.h"
 #include "flute.h"
 #include "hls.h"
+#include "dash.h"
 #include "mp4.h"
 #include "guide.h"
 #include "nipstore.h"
@@ -49,6 +50,7 @@
 #define NIP_GUIDES       4                /* documents of a content guide */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
+#define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
                                            * of a stream of 24 Mbit/s */
@@ -67,11 +69,12 @@
 
 /* what a file is taken for (the tag of flute_file_t) */
 enum { NIP_F_PLAYLIST = 1, NIP_F_LIST, NIP_F_SEGMENT, NIP_F_INIT, NIP_F_INIT2, NIP_F_LOGO,
-       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF };
+       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF };
 
 /* a service of the service list */
 typedef struct nip_service {
-  char manifest[HLS_URL];
+  char manifest[HLS_URL];       /* of HLS, "" none */
+  char dash[HLS_URL];           /* of MPEG-DASH, "" none */
   char name[128];
   char provider[64];
   char logo[HLS_URL];
@@ -117,12 +120,17 @@ typedef struct nip_session {
   int        nmedia;
 } nip_session_t;
 
-/* a presentation: its master playlist */
+/* a presentation: its master playlist - or its MPD, whose representations
+ * are put as the variants and audio renditions of a master playlist, each
+ * by the address of the MPD with "#<its id>" behind it; the segments of a
+ * representation that the file tables told so far are its media playlist */
 typedef struct nip_master {
   char         url[HLS_URL];
   hls_master_t master;
   uint32_t     told;            /* a probe: what was told of it (a sum of that), 0 nothing yet */
   int          at;              /* ... and at which session (its place + 1), 0 none yet */
+  dash_mpd_t  *dash;            /* of DASH: what the MPD says, NULL a master playlist */
+  hls_media_t *dash_media[DASH_REPS];   /* ... the segments of each representation, NULL none yet */
 } nip_master_t;
 
 /* a segment that came whole and waits for its turn */
@@ -192,6 +200,10 @@ struct nip {
   int            nsessions;
   nip_master_t  *masters;
   int            nmasters;
+
+  int            prefer_dash;   /* of a presentation that comes as HLS and as DASH: DASH is taken */
+  uint32_t       carriers[NIP_CARRIERS];        /* a probe: the carriers told (sums of what was told) */
+  int            ncarriers;
 
   /* run */
   nip_session_t *me;
@@ -395,6 +407,21 @@ nip_variant ( const nip_t *n, const nip_master_t *m, const nip_session_t *only,
   return best;
 }
 
+/* another presentation than m, of the other kind (HLS against DASH), with a
+ * variant whose segments come in the session: the same one as both (SES on
+ * 19.2E sends each of its services so) */
+static int
+nip_twin ( const nip_t *n, const nip_master_t *m, const nip_session_t *s )
+{
+  int i;
+
+  for (i = 0; i < n->nmasters; i++)
+    if (&n->masters[i] != m && (n->masters[i].dash != NULL) != (m->dash != NULL) &&
+        nip_variant(n, &n->masters[i], s, NULL, NULL) >= 0)
+      return 1;
+  return 0;
+}
+
 static uint32_t
 nip_url_sum ( const char *url )
 {
@@ -409,7 +436,7 @@ nip_service_of ( const nip_t *n, const char *manifest )
   int i;
 
   for (i = 0; i < n->nservices; i++)
-    if (nip_same(n->services[i].manifest, manifest))
+    if (nip_same(n->services[i].manifest, manifest) || nip_same(n->services[i].dash, manifest))
       return &n->services[i];
   return NULL;
 }
@@ -444,7 +471,7 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
   while (n->nnotes < NIP_NOTES && xml_next(&doc, "URI", &tag, &body)) {
     nt = &n->notes[n->nnotes];
     xml_text(body, nt->url, sizeof(nt->url));
-    if (!nip_ext(nt->url, ".m3u8"))
+    if (!nip_ext(nt->url, ".m3u8") && !nip_ext(nt->url, ".mpd"))
       continue;
     for (p = doc.p; p < doc.end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'); p++)
       ;
@@ -463,6 +490,137 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
       continue;
     nip_copyn(nt->text, sizeof(nt->text), p, (size_t)(e - p));
     n->nnotes++;
+  }
+}
+
+/* the text of an element of s as a number (0 none) */
+static long
+nip_child_num ( xml_span_t s, const char *name )
+{
+  char v[32];
+
+  return xml_child_text(s, name, v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+}
+
+/* the delivery parameters of a NIP stream of the network information file
+ * into c: 1 when it has those of a system known here */
+static int
+nip_nif_delivery ( xml_span_t st, decap_carrier_t *c, char *modulation, size_t mlen, char *fec, size_t flen )
+{
+  static const struct { const char *element; const char *system; } kinds[] = {
+    { "DVBS2X_NIPDeliveryParameters", "DVB-S2X" },
+    { "DVBS2_NIPDeliveryParameters", "DVB-S2" },
+    { "DVBT2_NIPDeliveryParameters", "DVB-T2" },
+  };
+  xml_span_t s;
+  xml_span_t tag;
+  xml_span_t dp;
+  char v[32];
+  size_t i;
+
+  for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+    s = st;
+    if (xml_next(&s, kinds[i].element, &tag, &dp))
+      break;
+  }
+  if (i == sizeof(kinds) / sizeof(kinds[0]))
+    return 0;
+  c->system = kinds[i].system;
+  /* (the frequency in 10 kHz, the symbol rate in thousands, as the
+   * descriptors of a NIT have them; DVB-T2: the centre frequency in Hz) */
+  if (i == 2) {
+    c->frequency = (uint32_t)(nip_child_num(dp, "centre_frequency") / 1000);
+    return c->frequency != 0;
+  }
+  c->frequency = (uint32_t)nip_child_num(dp, "Frequency") * 10;
+  c->symbol_rate = (uint32_t)nip_child_num(dp, "SymbolRate") * 1000;
+  if (xml_child_text(dp, "Polarization", v, sizeof(v)))
+    c->polarisation = v[0] == 'h' || v[0] == 'H' ? 'H' : v[0] == 'v' || v[0] == 'V' ? 'V' :
+                      v[0] == 'l' || v[0] == 'L' ? 'L' : v[0] == 'r' || v[0] == 'R' ? 'R' : 0;
+  if (xml_child_text(dp, "Modulation_Type", modulation, mlen) && modulation[0])
+    c->modulation = modulation;
+  if (xml_child_text(dp, "FEC", fec, flen) && fec[0])
+    c->fec = fec;
+  if (xml_child_text(dp, "Roll_off", v, sizeof(v)) && v[0])
+    c->rolloff = (int)(strtod(v, NULL) * 100 + 0.5);
+  if (xml_child_text(dp, "input_stream_identifier", v, sizeof(v)) && v[0])
+    c->stream = (int)strtol(v, NULL, 10);
+  if (xml_child_text(dp, "scrambling_sequence_index", v, sizeof(v)) && v[0])
+    c->pls_code = (int)strtol(v, NULL, 10);
+  return c->frequency != 0;
+}
+
+/* the network information file (ETSI TS 103 876 8.4.2): the NIP streams of
+ * the broadcast network and their carriers, told to the host as it takes
+ * those of a NIT - each once (again when it is described otherwise) */
+static void
+nip_nif ( nip_t *n, const char *txt, size_t len )
+{
+  static const char *const nets[] = { "ActualBroadcastNetwork", "OtherBroadcastNetwork" };
+  xml_span_t doc;
+  xml_span_t tag;
+  xml_span_t net;
+  xml_span_t s;
+  xml_span_t st;
+  xml_span_t pos;
+  decap_carrier_t c;
+  char modulation[16];
+  char fec[8];
+  char provider[64];
+  char key[48];
+  char v[32];
+  uint32_t sum;
+  long network;
+  int orbital;
+  size_t k;
+  int i;
+
+  for (k = 0; k < sizeof(nets) / sizeof(nets[0]); k++) {
+    doc = (xml_span_t){ txt, txt + len };
+    while (xml_next(&doc, nets[k], &tag, &net)) {
+      network = nip_child_num(net, "NIPNetworkID");
+      orbital = DECAP_ORBITAL_NONE;
+      s = net;
+      if (xml_next(&s, "SatellitePosition", &tag, &pos) && xml_child_text(pos, "OrbitalPosition", v, sizeof(v))) {
+        orbital = (int)(strtod(v, NULL) * 10 + 0.5);
+        if (xml_child_text(pos, "West_East_flag", v, sizeof(v)) && (v[0] == 'W' || v[0] == 'w'))
+          orbital = -orbital;
+      }
+      s = net;
+      while (xml_next(&s, "NIPStream", &tag, &st)) {
+        memset(&c, 0, sizeof(c));
+        c.orbital = orbital;
+        c.stream = -1;
+        c.pls_code = -1;
+        c.actual = k == 0;
+        if (!nip_nif_delivery(st, &c, modulation, sizeof(modulation), fec, sizeof(fec)))
+          continue;
+        if (xml_child_text(st, "LinkLayerFormat", v, sizeof(v)) && !strcmp(v, "TS")) {
+          c.ts_ids = 1;
+          c.onid = (uint16_t)network;
+          c.tsid = (uint16_t)nip_child_num(st, "NIPCarrierID");
+          c.sid = (uint16_t)nip_child_num(st, "NIPServiceID");
+        }
+        provider[0] = '\0';
+        xml_child_text(st, "NIPStreamProviderName", provider, sizeof(provider));
+        snprintf(key, sizeof(key), "carrier=%u%c", c.frequency, c.polarisation ? c.polarisation : 'X');
+        if (c.stream > 0)
+          snprintf(key + strlen(key), sizeof(key) - strlen(key), "-%d", c.stream);
+        if (c.ts_ids)
+          snprintf(key + strlen(key), sizeof(key) - strlen(key), ":%u", c.sid);
+        sum = decap_crc32_mpeg(0xffffffffu, (const uint8_t *)key, strlen(key));
+        sum = decap_crc32_mpeg(sum, (const uint8_t *)provider, strlen(provider));
+        sum ^= c.symbol_rate ^ ((uint32_t)c.rolloff << 24) ^ ((uint32_t)c.actual << 31) ^
+               (uint32_t)(c.orbital & 0xffff) ^ (c.modulation ? 0x1000 : 0) ^ (c.fec ? 0x2000 : 0);
+        for (i = 0; i < n->ncarriers && n->carriers[i] != sum; i++)
+          ;
+        if (i < n->ncarriers)
+          continue;
+        if (n->ncarriers < NIP_CARRIERS)
+          n->carriers[n->ncarriers++] = sum;
+        n->ops.carrier(n->opaque, &c, key, provider);
+      }
+    }
   }
 }
 
@@ -514,7 +672,7 @@ nip_label ( const nip_t *n, const char *manifest, char *label, size_t len )
  * later than the presentation is seen - the rate of a master changes with
  * every edition of it, that is no news) */
 static void
-nip_tell ( nip_t *n, nip_master_t *m, const nip_session_t *s, int v, const nip_seen_t *seen )
+nip_tell ( nip_t *n, nip_master_t *m, const nip_session_t *s, int v, const nip_seen_t *seen, int both )
 {
   const hls_variant_t *var = &m->master.variant[v];
   char label[128];
@@ -525,11 +683,13 @@ nip_tell ( nip_t *n, nip_master_t *m, const nip_session_t *s, int v, const nip_s
   nip_label(n, m->url, label, sizeof(label));
   if (var->height > 0)
     snprintf(res, sizeof(res), " %dx%d", var->width, var->height);
-  snprintf(info, sizeof(info), "HLS%s, %.1f Mbit/s, %s%s%s", res, var->bandwidth / 1e6,
-           seen->fmp4 ? "MP4 fragments" : "TS segments", m->master.nvariants > 1 ? ", more variants" : "",
-           seen->encrypted ? ", encrypted" : "");
+  snprintf(info, sizeof(info), "%s%s, %.1f Mbit/s, %s%s%s%s", m->dash ? "DASH" : "HLS", res,
+           var->bandwidth / 1e6, seen->fmp4 ? "MP4 fragments" : "TS segments",
+           m->master.nvariants > 1 ? ", more variants" : "", seen->encrypted ? ", encrypted" : "",
+           both ? (m->dash ? ", also as HLS" : ", also as DASH") : "");
   sum = decap_crc32_mpeg(0xffffffffu, (const uint8_t *)label, strlen(label)) ^
-        (uint32_t)(seen->fmp4 | (seen->encrypted << 1) | ((m->master.nvariants > 1) << 2)) ^
+        (uint32_t)(seen->fmp4 | (seen->encrypted << 1) | ((m->master.nvariants > 1) << 2) |
+                   ((m->dash != NULL) << 3) | (both << 4)) ^
         ((uint32_t)var->height << 8);
   if (sum == 0)
     sum = 1;
@@ -551,6 +711,7 @@ nip_tell_ready ( nip_t *n )
   const nip_session_t *where;
   const nip_seen_t *seen;
   nip_master_t *m;
+  int twin;
   int v;
   int i;
 
@@ -564,7 +725,12 @@ nip_tell_ready ( nip_t *n )
     if (v < 0)
       continue;
     m->at = (int)(where - n->sessions) + 1;
-    nip_tell(n, m, where, v, seen);
+    /* (a presentation that comes as HLS and as DASH in one session is one
+     * service: told as the kind that a run takes, the other one said) */
+    twin = nip_twin(n, m, where);
+    if (twin && (m->dash != NULL) != n->prefer_dash)
+      continue;
+    nip_tell(n, m, where, v, seen, twin);
   }
 }
 
@@ -586,6 +752,7 @@ nip_service_list ( nip_t *n, const char *url, const char *txt, size_t len )
   nip_service_t *sv;
   char lang[16];
   char v[128];
+  char u[HLS_URL];
   const uint32_t list = nip_url_sum(url);
   int i;
   int k;
@@ -606,22 +773,25 @@ nip_service_list ( nip_t *n, const char *url, const char *txt, size_t len )
     sv = &n->services[n->nservices];
     memset(sv, 0, sizeof(*sv));
     sv->list = list;
-    /* its manifest: the address of an instance that is one of HLS - in an
-     * element of its own, or as the text of the delivery parameters */
+    /* its manifests: the addresses of its instances of HLS and of DASH - in
+     * an element of their own, or as the text of the delivery parameters */
     doc = in;
     while (xml_next(&doc, "URI", &t2, &b2)) {
-      xml_text(b2, sv->manifest, sizeof(sv->manifest));
-      if (nip_ext(sv->manifest, ".m3u8"))
-        break;
-      sv->manifest[0] = '\0';
+      xml_text(b2, u, sizeof(u));
+      if (sv->manifest[0] == '\0' && nip_ext(u, ".m3u8"))
+        nip_copy(sv->manifest, sizeof(sv->manifest), u);
+      if (sv->dash[0] == '\0' && nip_ext(u, ".mpd"))
+        nip_copy(sv->dash, sizeof(sv->dash), u);
     }
     doc = in;
-    while (sv->manifest[0] == '\0' && xml_next(&doc, "IdentifierBasedDeliveryParameters", &t2, &b2)) {
-      xml_text(b2, sv->manifest, sizeof(sv->manifest));
-      if (!nip_ext(sv->manifest, ".m3u8"))
-        sv->manifest[0] = '\0';
+    while (xml_next(&doc, "IdentifierBasedDeliveryParameters", &t2, &b2)) {
+      xml_text(b2, u, sizeof(u));
+      if (sv->manifest[0] == '\0' && nip_ext(u, ".m3u8"))
+        nip_copy(sv->manifest, sizeof(sv->manifest), u);
+      if (sv->dash[0] == '\0' && nip_ext(u, ".mpd"))
+        nip_copy(sv->dash, sizeof(sv->dash), u);
     }
-    if (sv->manifest[0] == '\0')
+    if (sv->manifest[0] == '\0' && sv->dash[0] == '\0')
       continue;
     /* its name: the English one, else the first */
     doc = in;
@@ -1768,6 +1938,8 @@ nip_segment_wanted ( const nip_t *n, const char *location )
  * The files
  * *************************************************************************/
 
+static void nip_dash_segment ( nip_t *n, const flute_file_t *f );
+
 static int
 nip_want_kind ( void *opaque, flute_file_t *f )
 {
@@ -1777,10 +1949,15 @@ nip_want_kind ( void *opaque, flute_file_t *f )
 
   /* the playlists, of every session: a master may come in another one
    * than the media playlists it names */
-  if (nip_ext(f->location, ".m3u8") && f->length <= NIP_PLAYLIST) {
+  if ((nip_ext(f->location, ".m3u8") || nip_ext(f->location, ".mpd") ||
+       !strncmp(f->type, "application/dash+xml", 20)) && f->length <= NIP_PLAYLIST) {
     f->tag = (void *)(intptr_t)NIP_F_PLAYLIST;
     return 1;
   }
+  /* (a segment of a representation of DASH: its place in the list of that
+   * one's segments - which is what tells a session, as a media playlist of
+   * HLS does) */
+  nip_dash_segment(n, f);
   /* the service list, and the service information file */
   if (!strncmp(f->type, "application/vnd.dvb.dvbi", 24) && f->length <= NIP_LIST) {
     f->tag = (void *)(intptr_t)NIP_F_LIST;
@@ -1788,6 +1965,12 @@ nip_want_kind ( void *opaque, flute_file_t *f )
   }
   if (!strncmp(f->type, "application/xml+dvb-nip-sif", 27) && f->length <= NIP_PLAYLIST) {
     f->tag = (void *)(intptr_t)NIP_F_SIF;
+    return 1;
+  }
+  /* a probe: the network information, for the carriers of the network */
+  if (n->port == 0 && n->ops.carrier != NULL && !strncmp(f->type, "application/xml+dvb-nip-nif", 27) &&
+      f->length <= NIP_PLAYLIST) {
+    f->tag = (void *)(intptr_t)NIP_F_NIF;
     return 1;
   }
   if (n->port == 0)
@@ -1929,10 +2112,14 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
 {
   int i;
 
+  for (i = 0; i < 2; i++) {
+    n->trk[i].url[0] = '\0';
+    n->trk[i].have = 0;
+    n->trk[i].media.nsegments = 0;
+    n->trk[i].init_url[0] = '\0';
+    n->trk[i].have_init = 0;
+  }
   nip_copy(n->trk[0].url, sizeof(n->trk[0].url), m->master.variant[v].url);
-  n->trk[0].have = 0;
-  n->trk[1].url[0] = '\0';
-  n->trk[1].have = 0;
   n->master = (int)(m - n->masters);
   nip_copy(n->pres_url, sizeof(n->pres_url), m->url);
   /* its audio: the rendition of its group that is the default, else the
@@ -1950,8 +2137,8 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
   nip_alts(n, &m->master, v);
   nip_names(n);
   flute_ask_again(n->flute);
-  nip_log(n, 6, "nip: %s, variant %dx%d %.1f Mbit/s of %d%s", n->name[0] ? n->name : "service",
-          m->master.variant[v].width, m->master.variant[v].height,
+  nip_log(n, 6, "nip: %s, %s variant %dx%d %.1f Mbit/s of %d%s", n->name[0] ? n->name : "service",
+          m->dash ? "DASH" : "HLS", m->master.variant[v].width, m->master.variant[v].height,
           m->master.variant[v].bandwidth / 1e6, m->master.nvariants,
           n->trk[1].url[0] ? ", audio in segments of its own" : "");
 }
@@ -1959,7 +2146,10 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
 /* what the service plays: the presentation whose master playlist names a
  * media playlist of its session as a variant - the master may come in
  * another session -, of its variants there the one of the highest rate. The
- * variant taken stays (the rates of a master change with every edition) */
+ * variant taken stays (the rates of a master change with every edition) -
+ * but of a presentation that comes as HLS and as DASH, the kind asked for
+ * takes the place of the other one as long as nothing went out yet: which
+ * one was seen first is by chance */
 static void
 nip_choose ( nip_t *n )
 {
@@ -1969,11 +2159,21 @@ nip_choose ( nip_t *n )
   int v;
   int i;
 
-  if (n->me == NULL || n->trk[0].url[0] != '\0')
+  if (n->me == NULL)
     return;
+  if (n->trk[0].url[0] != '\0') {
+    if (n->started || n->master < 0)
+      return;
+    m = &n->masters[n->master];
+    if ((m->dash != NULL) == n->prefer_dash || !nip_twin(n, m, n->me))
+      return;
+  }
   for (i = 0; i < n->nmasters; i++) {
     m = &n->masters[i];
     if ((v = nip_variant(n, m, n->me, NULL, NULL)) < 0)
+      continue;
+    /* (of one that comes as HLS and as DASH, the kind asked for) */
+    if (nip_twin(n, m, n->me) && (m->dash != NULL) != n->prefer_dash)
       continue;
     if (best < 0 || m->master.variant[v].bandwidth > n->masters[best].master.variant[bv].bandwidth) {
       best = i;
@@ -1984,53 +2184,35 @@ nip_choose ( nip_t *n )
     nip_take(n, &n->masters[best], bv);
 }
 
+/* a media playlist of a session (location; md what it lists) - or the
+ * segments a representation of DASH has so far, as such a list: with
+ * segments it tells what its session carries; a run takes it for the
+ * rendition or the variant it is of */
 static void
-nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
+nip_media ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t *md )
 {
-  nip_session_t *s = nip_session(n, f->group, f->port, 1);
-  nip_master_t *m;
   nip_seen_t *sn;
-  hls_media_t *md;
-  const int kind = hls_kind(txt, len);
   uint64_t before;
   uint64_t last;
   int had;
   int i;
   int k;
 
-  if (s == NULL || kind == 0)
-    return;
-  if (kind == 1) {
-    /* a master: of a presentation, whose media playlists may come elsewhere */
-    if ((m = nip_master(n, f->location, 1)) == NULL)
-      return;
-    hls_master(txt, len, f->location, &m->master);
-    if (n->port != 0)
-      nip_choose(n);
-    return;
-  }
-  /* a media playlist: with segments, it tells what its session carries */
-  if (nip_seen(s, f->location) == NULL && s->nmedia < NIP_SESSION_MEDIA) {
-    if ((md = malloc(sizeof(*md))) == NULL)
-      return;
-    hls_media(txt, len, f->location, md);
-    if (md->nsegments > 0) {
-      sn = &s->media[s->nmedia++];
-      nip_copy(sn->url, sizeof(sn->url), f->location);
-      sn->fmp4 = md->map[0] != '\0' || nip_ext(md->segment[0].url, ".m4s");
-      sn->encrypted = md->encrypted != 0;
-    }
-    free(md);
+  if (nip_seen(s, location) == NULL && s->nmedia < NIP_SESSION_MEDIA && md->nsegments > 0) {
+    sn = &s->media[s->nmedia++];
+    nip_copy(sn->url, sizeof(sn->url), location);
+    sn->fmp4 = md->map[0] != '\0' || nip_ext(md->segment[0].url, ".m4s");
+    sn->encrypted = md->encrypted != 0;
   }
   if (n->port == 0)
     return;
   nip_choose(n);
   for (i = 0; i < 2; i++) {
     nip_track_t *t = &n->trk[i];
-    if (!nip_same(f->location, t->url))
+    if (!nip_same(location, t->url))
       continue;
     before = t->have ? t->media.segment[0].seq : 0;
-    hls_media(txt, len, f->location, &t->media);
+    t->media = *md;
     t->have = t->media.nsegments > 0;
     /* (its numbers went back behind what the list had: the sender started
      * the presentation anew - it begins again with the first that is here) */
@@ -2052,8 +2234,8 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
     /* (encrypted: no key is to be had here - nothing is made of it) */
     if (t->media.encrypted && !n->encrypted) {
       n->encrypted = 1;
-      nip_log(n, 4, "nip: %s is encrypted (EXT-X-KEY): nothing is made of it",
-              n->name[0] ? n->name : "the service");
+      nip_log(n, 4, "nip: %s is encrypted (%s): nothing is made of it", n->name[0] ? n->name : "the service",
+              strchr(location, '#') ? "ContentProtection" : "EXT-X-KEY");
     }
     if (t->media.map[0] != '\0' && strcmp(t->media.map, t->init_url)) {
       nip_copy(t->init_url, sizeof(t->init_url), t->media.map);
@@ -2064,12 +2246,12 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
   }
   for (i = 0; i < n->nalt; i++) {
     nip_alt_t *a = &n->alt[i];
-    if (!nip_same(f->location, a->url))
+    if (!nip_same(location, a->url))
       continue;
     had = a->have;
     before = had ? a->media.segment[0].seq : 0;
     last = had ? a->media.segment[a->media.nsegments - 1].seq : 0;
-    hls_media(txt, len, f->location, &a->media);
+    a->media = *md;
     /* (one that is something else than segments of a TS as they are stands in for nothing) */
     a->have = a->media.nsegments > 0 && !a->media.encrypted && a->media.map[0] == '\0';
     /* (its numbers do not go on from those it had - its packager started
@@ -2078,6 +2260,171 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
       a->mapped = 0;
     nip_emit(n);
   }
+}
+
+/* the address a representation of an MPD is known by, as a variant or a
+ * rendition: the MPD's, "#" and its id */
+static void
+nip_rep_url ( const nip_master_t *m, const dash_rep_t *r, char *buf, size_t len )
+{
+  nip_copy(buf, len, m->url);
+  nip_cat(buf, len, "#");
+  nip_cat(buf, len, r->id);
+}
+
+/* an MPD: its representations as the variants (video; audio when it has no
+ * video) and audio renditions of a master playlist */
+static void
+nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
+{
+  hls_media_t *keep[DASH_REPS];
+  hls_master_t *hm;
+  nip_master_t *m;
+  dash_mpd_t *d;
+  const dash_rep_t *r;
+  int video = 0;
+  int audios = 0;
+  int changed;
+  int i;
+  int k;
+
+  if (nip_session(n, f->group, f->port, 1) == NULL || (m = nip_master(n, f->location, 1)) == NULL)
+    return;
+  if ((d = malloc(sizeof(*d))) == NULL)
+    return;
+  dash_mpd(txt, len, f->location, d);
+  /* (the segments known of a representation stay with it from edition to
+   * edition, by its id) */
+  memset(keep, 0, sizeof(keep));
+  for (k = 0; m->dash != NULL && k < m->dash->nreps; k++) {
+    for (i = 0; i < d->nreps && strcmp(d->rep[i].id, m->dash->rep[k].id); i++)
+      ;
+    if (i < d->nreps && keep[i] == NULL)
+      keep[i] = m->dash_media[k];
+    else
+      free(m->dash_media[k]);
+  }
+  memcpy(m->dash_media, keep, sizeof(keep));
+  /* (new representations: the tables that were read before the MPD came
+   * are read again when they come next - the segment that comes now is
+   * one of them) */
+  changed = m->dash == NULL || m->dash->nreps != d->nreps;
+  for (i = 0; !changed && i < d->nreps; i++)
+    changed = strcmp(m->dash->rep[i].id, d->rep[i].id) || strcmp(m->dash->rep[i].media, d->rep[i].media);
+  free(m->dash);
+  m->dash = d;
+  if (changed)
+    flute_ask_again(n->flute);
+  for (i = 0; i < d->nreps; i++)
+    video |= d->rep[i].kind == DASH_VIDEO;
+  hm = &m->master;
+  memset(hm, 0, sizeof(*hm));
+  for (i = 0; i < d->nreps; i++) {
+    r = &d->rep[i];
+    if (r->kind == (video ? DASH_VIDEO : DASH_AUDIO) && hm->nvariants < HLS_VARIANTS) {
+      hls_variant_t *v = &hm->variant[hm->nvariants++];
+      nip_rep_url(m, r, v->url, sizeof(v->url));
+      v->bandwidth = r->bandwidth;
+      v->width = r->width;
+      v->height = r->height;
+      nip_copy(v->codecs, sizeof(v->codecs), r->codecs);
+    } else if (video && r->kind == DASH_AUDIO && hm->naudios < HLS_AUDIOS) {
+      hls_audio_t *a = &hm->audio[hm->naudios++];
+      nip_rep_url(m, r, a->url, sizeof(a->url));
+      nip_copy(a->group, sizeof(a->group), "audio");
+      nip_copy(a->lang, sizeof(a->lang), r->lang);
+      a->dflt = r->main;
+      audios++;
+    }
+  }
+  for (i = 0; audios > 0 && i < hm->nvariants; i++)
+    nip_copy(hm->variant[i].audio, sizeof(hm->variant[i].audio), "audio");
+  if (n->port != 0)
+    nip_choose(n);
+}
+
+/* a file a table tells: is it a segment of a representation of an MPD, it
+ * is put into the list of that one's segments (by its number, the latest
+ * HLS_SEGMENTS of them), and the list is taken as a media playlist would be */
+static void
+nip_dash_segment ( nip_t *n, const flute_file_t *f )
+{
+  nip_master_t *m;
+  nip_session_t *s;
+  hls_media_t *md;
+  const dash_rep_t *r;
+  char url[HLS_URL];
+  uint64_t num;
+  int i;
+  int k;
+  int j;
+
+  for (i = 0; i < n->nmasters; i++) {
+    m = &n->masters[i];
+    for (k = 0; m->dash != NULL && k < m->dash->nreps; k++) {
+      r = &m->dash->rep[k];
+      if ((r->kind != DASH_VIDEO && r->kind != DASH_AUDIO) || !dash_match(r, f->location, &num))
+        continue;
+      if ((md = m->dash_media[k]) == NULL && (md = m->dash_media[k] = calloc(1, sizeof(*md))) == NULL)
+        return;
+      for (j = 0; j < md->nsegments && md->segment[j].seq != num; j++)
+        ;
+      if (j < md->nsegments)
+        return;                                 /* (told before: a table lists it again) */
+      /* (far behind what it has: its numbers began anew - a list of it alone) */
+      if (md->nsegments > 0 && num + 2 * HLS_SEGMENTS < md->segment[0].seq)
+        md->nsegments = 0;
+      if (md->nsegments == HLS_SEGMENTS) {
+        if (num < md->segment[0].seq)
+          return;
+        memmove(&md->segment[0], &md->segment[1], (HLS_SEGMENTS - 1) * sizeof(md->segment[0]));
+        md->nsegments--;
+      }
+      for (j = md->nsegments; j > 0 && md->segment[j - 1].seq > num; j--)
+        md->segment[j] = md->segment[j - 1];
+      nip_copy(md->segment[j].url, sizeof(md->segment[j].url), f->location);
+      md->segment[j].seq = num;
+      md->segment[j].ms = dash_ms(r);
+      md->nsegments++;
+      nip_copy(md->map, sizeof(md->map), r->init);
+      md->encrypted = m->dash->encrypted;
+      if ((s = nip_session(n, f->group, f->port, 1)) == NULL)
+        return;
+      nip_rep_url(m, r, url, sizeof(url));
+      nip_media(n, s, url, md);
+      return;
+    }
+  }
+}
+
+static void
+nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
+{
+  nip_session_t *s = nip_session(n, f->group, f->port, 1);
+  nip_master_t *m;
+  hls_media_t *md;
+  const int kind = hls_kind(txt, len);
+
+  if (dash_is_mpd(txt, len)) {
+    nip_mpd(n, f, txt, len);
+    return;
+  }
+  if (s == NULL || kind == 0)
+    return;
+  if (kind == 1) {
+    /* a master: of a presentation, whose media playlists may come elsewhere */
+    if ((m = nip_master(n, f->location, 1)) == NULL)
+      return;
+    hls_master(txt, len, f->location, &m->master);
+    if (n->port != 0)
+      nip_choose(n);
+    return;
+  }
+  if ((md = malloc(sizeof(*md))) == NULL)
+    return;
+  hls_media(txt, len, f->location, md);
+  nip_media(n, s, f->location, md);
+  free(md);
 }
 
 static void
@@ -2132,6 +2479,9 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
     nip_sif(n, (const char *)data, len);
     if (n->port != 0)
       nip_names(n);
+    break;
+  case NIP_F_NIF:
+    nip_nif(n, (const char *)data, len);
     break;
   case NIP_F_GUIDES:
     nip_guide_list(n, (const char *)data, len);
@@ -2243,6 +2593,7 @@ void
 nip_destroy ( nip_t *n )
 {
   int i;
+  int j;
 
   if (n == NULL)
     return;
@@ -2256,11 +2607,22 @@ nip_destroy ( nip_t *n )
   free(n->logo);
   free(n->notes);
   free(n->alt);
+  for (i = 0; i < n->nmasters; i++) {
+    free(n->masters[i].dash);
+    for (j = 0; j < DASH_REPS; j++)
+      free(n->masters[i].dash_media[j]);
+  }
   free(n->masters);
   free(n->au);
   free(n->aubuf);
   free(n->services);
   free(n);
+}
+
+void
+nip_set_dash ( nip_t *n, int dash )
+{
+  n->prefer_dash = dash != 0;
 }
 
 void

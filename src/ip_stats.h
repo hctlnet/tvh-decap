@@ -90,6 +90,22 @@ typedef struct ip_count {
   uint64_t packets, bytes;
 } ip_count_t;
 
+/* what a stream of DVB-NIP says it is: its NIP Actual Carrier Information
+ * (ETSI TS 103 876 8.7, EXT_NACI in the LCT packets of TSI 1 to the
+ * announcement channel) */
+typedef struct ip_naci {
+  int      have;
+  uint16_t network;           /* NIPNetworkID: the original network id with MPE */
+  uint16_t carrier;           /* NIPCarrierID: the transport stream id with MPE */
+  uint16_t link;              /* NIPLinkID */
+  uint16_t service;           /* NIPServiceID: the service with MPE, else 0 */
+  char     provider[64];      /* NIPStreamProviderName, "" not said */
+} ip_naci_t;
+
+/* a UDP payload to the announcement channel (n bytes): when it is an LCT
+ * packet of TSI 1 with EXT_NACI, what it says into *c and 1 */
+int ip_nip_naci ( const uint8_t *d, size_t n, ip_naci_t *c );
+
 typedef struct ip_stats {
   ip_count_t v4_multicast, v4_broadcast, v4_unicast_udp, v4_unicast_tcp, v4_unicast_other;
   ip_count_t v6_multicast, v6_unicast_udp, v6_unicast_tcp, v6_unicast_other;
@@ -101,6 +117,7 @@ typedef struct ip_stats {
   uint64_t   nip_announce;    /* packets to the announcement channel of DVB-NIP
                                  (ETSI TS 103 876 8.2.2: 224.0.23.14 or
                                  ff0x::12d, port 3937), table full or not */
+  ip_naci_t  nip_naci;        /* ... what the stream says it is, the last one said */
 } ip_stats_t;
 
 /* an IPv4 or IPv6 packet (n bytes) */

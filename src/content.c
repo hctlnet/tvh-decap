@@ -228,8 +228,15 @@ decap_ip_text ( const ip_stats_t *st, int64_t us, char *buf, size_t len )
   char a[32];
 
   buf[0] = '\0';
-  if (mc)
+  /* (what a stream of DVB-NIP says it is comes first: its provider and ids) */
+  if (st->nip_naci.have)
+    text_add(buf, len, &n, "DVB-NIP %s%snetwork %u, carrier %u, link %u, service %u", st->nip_naci.provider,
+             st->nip_naci.provider[0] ? ": " : "", st->nip_naci.network, st->nip_naci.carrier,
+             st->nip_naci.link, st->nip_naci.service);
+  if (mc) {
+    text_add(buf, len, &n, "%s", n ? "; " : "");
     ip_text_multicast(st, mc, us, buf, len, &n);
+  }
   if (bc) {
     text_amount(a, sizeof(a), bc, us);
     text_add(buf, len, &n, "%sbroadcast %s", n ? "; " : "", a);

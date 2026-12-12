@@ -168,6 +168,64 @@ ip_nip_announce_v6 ( const uint8_t *a )
          a[14] == 0x01 && a[15] == 0x2d;
 }
 
+int
+ip_nip_naci ( const uint8_t *d, size_t n, ip_naci_t *c )
+{
+  size_t hl;
+  size_t i;
+  size_t tl;
+  size_t ol;
+  size_t el;
+  size_t pl;
+  uint32_t tsi;
+
+  /* the LCT header (RFC 5651): version 1, the length of the CCI by C, of
+   * the TSI by S and H, of the TOI by O and H, the header extensions behind
+   * them up to HDR_LEN */
+  if (n < 4 || (d[0] >> 4) != 1 || (hl = 4 * (size_t)d[2]) > n)
+    return 0;
+  i = 4 + 4 * (size_t)(((d[0] >> 2) & 3) + 1);
+  tl = 4 * (size_t)(d[1] >> 7) + 2 * (size_t)((d[1] >> 4) & 1);
+  ol = 4 * (size_t)((d[1] >> 5) & 3) + 2 * (size_t)((d[1] >> 4) & 1);
+  if (i + tl + ol > hl || tl == 0)
+    return 0;
+  tsi = 0;
+  for (el = 0; el < tl; el++)
+    tsi = (tsi << 8) | d[i + el];
+  if (tsi != 1)
+    return 0;
+  for (i += tl + ol; i + 4 <= hl; i += el) {
+    /* (HET 128 and up: four bytes; below: HEL words of four bytes) */
+    if (d[i] >= 128) {
+      el = 4;
+      continue;
+    }
+    if ((el = 4 * (size_t)d[i + 1]) == 0 || i + el > hl)
+      return 0;
+    /* EXT_NACI (HET 68): the ids, the length of the name, the name */
+    if (d[i] == 68 && el >= 12) {
+      c->network = (uint16_t)((d[i + 2] << 8) | d[i + 3]);
+      c->carrier = (uint16_t)((d[i + 4] << 8) | d[i + 5]);
+      c->link = (uint16_t)((d[i + 6] << 8) | d[i + 7]);
+      c->service = (uint16_t)((d[i + 8] << 8) | d[i + 9]);
+      pl = d[i + 11];
+      if (12 + pl > el)
+        pl = el - 12;
+      if (pl >= sizeof(c->provider))
+        pl = sizeof(c->provider) - 1;
+      memcpy(c->provider, d + i + 12, pl);
+      c->provider[pl] = '\0';
+      /* (a name as the stream sends it: what is no printable character is a '?') */
+      for (el = 0; el < pl; el++)
+        if ((unsigned char)c->provider[el] < 0x20 || c->provider[el] == 0x7f)
+          c->provider[el] = '?';
+      c->have = 1;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static void
 ip_flow ( ip_stats_t *s, int v6, const uint8_t *src, const uint8_t *addr, uint16_t port,
           const uint8_t *payload, size_t n )
@@ -226,8 +284,10 @@ ip_stats_ipv4 ( ip_stats_t *s, const uint8_t *d, size_t n )
      * a port) */
     if (d[9] == 17 && tot >= ihl + 8 && !((d[6] & 0x1f) || d[7])) {
       const uint16_t port = (uint16_t)((d[ihl + 2] << 8) | d[ihl + 3]);
-      if (port == NIP_ANNOUNCE_PORT && !memcmp(dst, NIP_ANNOUNCE_V4, 4))
+      if (port == NIP_ANNOUNCE_PORT && !memcmp(dst, NIP_ANNOUNCE_V4, 4)) {
         s->nip_announce++;
+        ip_nip_naci(d + ihl + 8, tot - ihl - 8, &s->nip_naci);
+      }
       ip_flow(s, 0, d + 12, dst, port, d + ihl + 8, tot - ihl - 8);
     }
   } else if (dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff && dst[3] == 0xff) {
@@ -256,8 +316,10 @@ ip_stats_ipv6 ( ip_stats_t *s, const uint8_t *d, size_t n )
     ip_add(&s->v6_multicast, tot);
     if (d[6] == 17 && tot >= 48) {
       const uint16_t port = (uint16_t)((d[42] << 8) | d[43]);
-      if (port == NIP_ANNOUNCE_PORT && ip_nip_announce_v6(d + 24))
+      if (port == NIP_ANNOUNCE_PORT && ip_nip_announce_v6(d + 24)) {
         s->nip_announce++;
+        ip_nip_naci(d + 48, tot - 48, &s->nip_naci);
+      }
       ip_flow(s, 1, NULL, d + 24, port, d + 48, tot - 48);
     }
   } else if (d[6] == 17) {
