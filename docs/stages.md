@@ -90,6 +90,13 @@ unicast by protocol, and the other protocol types of GSE, for example
 `multicast 2.2 Mbit/s, 2 groups (2 edi)`. Rates need a clock of the host
 (`now_us`); without one, as in `decap-run`, the line gives amounts.
 
+A stream of DVB-NIP says what it is: its NIP Actual Carrier Information
+(ETSI TS 103 876 8.7, the header extension EXT_NACI of the LCT packets of TSI
+1 to the announcement channel) - the line begins with it,
+`DVB-NIP SES: network 1, carrier 1045, link 1, service 0; multicast ...`
+(with MPE the network is the original network id, the carrier the transport
+stream id, the service the one with the MPE).
+
 A PID whose sections are scrambled, or whose datagrams are no IP, is a find
 too, with that as its info: there is nothing below it, and the user sees
 why.

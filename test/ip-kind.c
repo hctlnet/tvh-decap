@@ -261,6 +261,36 @@ main ( void )
     expect("ff05::12e is DVB-NIP", decap_ip_content(&v6b) == NULL);
   }
 
+  /* DVB-NIP: what a stream says it is (EXT_NACI, ETSI TS 103 876 8.7): an
+   * LCT packet of TSI 1 without payload, its header extension of type 68 */
+  {
+    static ip_stats_t a, b;
+    static const uint8_t ANN[4] = { 224, 0, 23, 14 };
+    /* version 1, S=0 H=1 (TSI and TOI 16 bits), HDR_LEN 8 words: CCI,
+     * TSI 1, TOI 0, EXT_NACI of 5 words (ids 318, 7500, 0, 17702, the name
+     * "EUTELSAT"), its FEC payload id */
+    static const uint8_t naci[] = {
+      0x10, 0x10, 8, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+      68, 5, 0x01, 0x3e, 0x1d, 0x4c, 0x00, 0x00, 0x45, 0x26, 0, 8,
+      'E', 'U', 'T', 'E', 'L', 'S', 'A', 'T', 0, 0, 0, 0,
+    };
+    static uint8_t tsi0[sizeof(naci)];
+    static const char *want = "DVB-NIP EUTELSAT: network 318, carrier 7500, link 0, service 17702; multicast ";
+    char line[256];
+
+    memcpy(tsi0, naci, sizeof(naci));
+    tsi0[9] = 0;
+    datagram_to(&a, SENDER, ANN, 3937, naci, sizeof(naci));
+    datagram_to(&b, SENDER, ANN, 3937, tsi0, sizeof(tsi0));
+    expect("EXT_NACI is not read",
+           a.nip_naci.have && a.nip_naci.network == 318 && a.nip_naci.carrier == 7500 && a.nip_naci.link == 0 &&
+           a.nip_naci.service == 17702 && !strcmp(a.nip_naci.provider, "EUTELSAT"));
+    expect("an EXT_NACI of another session than TSI 1 is read", !b.nip_naci.have);
+    decap_ip_text(&a, 0, line, sizeof(line));
+    expect("the information line does not begin with what the stream says it is",
+           !strncmp(line, want, strlen(want)));
+  }
+
   if (fails)
     return 1;
   printf("ip-kind: ok\n");
