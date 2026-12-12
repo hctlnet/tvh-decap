@@ -103,7 +103,16 @@ for takes the place of the other one as long as nothing went out.
 
 A service is found as soon as its master playlist (or MPD) and a media
 playlist with segments (or a segment of a representation) have come, and
-found again when its name changes. The service list
+found again when its name changes.
+
+A probe also tells the carriers the network information file of the stream
+describes (ETSI TS 103 876 8.4.2: the NIP streams of the network, with their
+delivery parameters - those of DVB-S2, DVB-S2X and DVB-T2), each as a find
+with `DECAP_FOUND_CARRIER` that is told only, and again when it is described
+otherwise: `carrier=12441000V` with the line "DVB-NIP carrier: DVB-S2X
+12441.000 MHz V 27.5 MS/s, GSE in input stream 0". A stream in MPE gives the
+ids of its transport stream and its service (`carrier=12206980H:17702`), one
+of another network than the stream's own says so. The service list
 comes every few seconds, later than the playlists, and a host ends a probe
 that finds nothing new for a while.
 

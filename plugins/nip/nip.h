@@ -23,6 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tvh_decap.h"
+
 /*
  * DVB-NIP (ETSI TS 103 876) as it is received: the IP datagrams of a NIP
  * stream in; the services it carries as HLS or MPEG-DASH presentations found (a probe),
@@ -43,6 +45,10 @@ typedef struct nip_ops {
   void (*logo)  (void *opaque, uint32_t service, const char *mime, const uint8_t *data, size_t len);
   /* a line for the log, level as in syslog */
   void (*log)   (void *opaque, int level, const char *line);
+  /* probe, optional (NULL): a carrier of the broadcast network as the network
+   * information file of the stream describes it; key: what tells it from the
+   * others ("carrier=12441000V"), provider: of its stream ("" not said) */
+  void (*carrier) (void *opaque, const decap_carrier_t *c, const char *key, const char *provider);
 } nip_ops_t;
 
 /* port 0: a probe - every service of the stream is told when it is seen,

@@ -403,6 +403,9 @@ $NIP --probe $T/nip.ts > $T/nip.probe 2> $T/nip.probe.err
 ok "nip: the probe finds the services by the group and port of their session, and what they are" "$(grep -c "nip 225.0.0.1:5001 -> TS: .*; HLS 1280x720, 2.0 Mbit/s, TS segments, more variants$" $T/nip.probe) $(grep -c "nip 225.0.0.1:5002 -> TS: .*; HLS 640x360, 1.5 Mbit/s, MP4 fragments$" $T/nip.probe)" "1 1"
 ok "nip: a service whose segments are encrypted is told only" "$(grep -c "nip 225.0.0.1:5003 -> TS: told only; HLS 640x360, 1.0 Mbit/s, TS segments, encrypted$" $T/nip.probe)" "1"
 ok "nip: no other stage takes the sessions for something else" "$(grep -c -- "-> TS" $T/nip.probe)" "3"
+python3 test/mknip.py $T/nip-nif.ts 600 nif
+$NIP --probe $T/nip-nif.ts > $T/nipn.probe 2> /dev/null
+ok "nip: the carriers of the network information are told only, as they are described (MPE in a service, GSE in an input stream, another network)" "$(grep " carrier=" $T/nipn.probe | sed 's/^ *//' | tr '\n' '|')" "nip carrier=11000000V:3 -> TS: told only; DVB-NIP carrier: DVB-S2 11000.000 MHz V 27.5 MS/s 8PSK 3/4, MPE in service 3 of onid 1 tsid 7|nip carrier=12000000H-5 -> TS: told only; DVB-NIP carrier: DVB-S2X 12000.000 MHz H 30.0 MS/s, GSE in input stream 5|nip carrier=11500000V -> TS: told only; DVB-NIP carrier: DVB-S2X 11500.000 MHz V 20.0 MS/s, GSE in input stream 0, of another network|"
 mkdir -p $T/nipside
 $NIP --side $T/nipside $T/nip.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1.ts 2> $T/nip1.err
 ok "nip: segments of a TS go out in the order of the playlist, from the first that came whole" "$(python3 test/tsinfo.py $T/nip1.ts marks)" "2:40 3:40 4:40 5:40 6:40 7:40 8:40"

@@ -24,7 +24,8 @@
  * segments of MPEG-DASH ones, a service list that names them, their logos.
  * A service is the FLUTE session its segments come in; address: its group
  * and port, "a.b.c.d:port" - with the option "format=dash" a service that
- * comes as both is taken as DASH (else as HLS).
+ * comes as both is taken as DASH (else as HLS). A probe tells the carriers
+ * the network information file of the stream describes too (told only).
  */
 
 #include "stage_util.h"
@@ -76,6 +77,36 @@ nip_stage_logo ( void *opaque, uint32_t service, const char *mime, const uint8_t
     s->side(s->side_opaque, &side);
 }
 
+/* a carrier of the network information: told only (a host built before
+ * carriers were told lists it), with what describes it */
+static void
+nip_stage_carrier ( void *opaque, const decap_carrier_t *c, const char *key, const char *provider )
+{
+  nip_stage_t *s = opaque;
+  decap_found_t f = { .flags = DECAP_FOUND_TOLD | DECAP_FOUND_CARRIER };
+  char info[320];
+  char ids[96] = "";
+  char tuning[96] = "";
+
+  if (s->found == NULL)
+    return;
+  if (c->symbol_rate)
+    snprintf(tuning, sizeof(tuning), " %c %.1f MS/s%s%s%s%s", c->polarisation ? c->polarisation : '?',
+             c->symbol_rate / 1e6, c->modulation ? " " : "", c->modulation ? c->modulation : "",
+             c->fec ? " " : "", c->fec ? c->fec : "");
+  if (c->ts_ids)
+    snprintf(ids, sizeof(ids), ", MPE in service %u of onid %u tsid %u", c->sid, c->onid, c->tsid);
+  else if (c->stream >= 0)
+    snprintf(ids, sizeof(ids), ", GSE in input stream %d", c->stream);
+  snprintf(info, sizeof(info), "DVB-NIP carrier: %s %.3f MHz%s%s%s", c->system, c->frequency / 1e3, tuning, ids,
+           c->actual ? "" : ", of another network");
+  f.address = key;
+  f.label = provider;
+  f.info = info;
+  f.carrier = c;
+  s->found(s->opaque, &f);
+}
+
 static void
 nip_stage_log ( void *opaque, int level, const char *line )
 {
@@ -87,6 +118,7 @@ nip_stage_log ( void *opaque, int level, const char *line )
 
 static const nip_ops_t nip_stage_ops = {
   .ts = nip_stage_ts, .found = nip_stage_found, .logo = nip_stage_logo, .log = nip_stage_log,
+  .carrier = nip_stage_carrier,
 };
 
 static void

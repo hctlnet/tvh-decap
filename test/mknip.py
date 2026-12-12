@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
+"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
 stream (ETSI TS 103 876), for tests: files sent with FLUTE (RFC 6726, no FEC code) to multicast groups.
 
   224.0.23.14:3937   the announcement: a DVB-I service list of three services, the service information file (with
-                     a note on the manifests of One and Two) and the manifest of the content guide
+                     a note on the manifests of One and Two) and the manifest of the content guide; with "nif"
+                     the network information file too (two NIP streams of the network - MPE in a service of a
+                     TS, GSE in an input stream - and one of another network)
   225.0.0.1:5001     service "One": HLS with segments of a transport stream (tsid 7, service 3), eight of them
                      come; each has a packet on the PIDs of SDT and EIT, which a receiver leaves out
   225.0.0.1:5002     service "Two": HLS with MP4 fragments, video (H.264) and audio (AAC) in segments of their
@@ -378,6 +380,27 @@ sif = ('<?xml version="1.0" encoding="UTF-8"?><ServiceInformationFile xmlns="urn
        '<URI>http://dvb.gw/a/index.m3u8</URI>\n<!-- First -->\n'
        '<URI>http://dvb.gw/b/index.m3u8</URI>\n<!-- Second one -->\n'
        '<URI>http://dvb.gw/lists/test.xml</URI></BroadcastMedia></BroadcastMediaStream></ServiceInformationFile>').encode()
+# the network information: two NIP streams of the network (MPE in a service of a TS, GSE in an input stream with a
+# scrambling sequence index), one of another network (west)
+nif = ('<?xml version="1.0" encoding="UTF-8"?><NetworkInformationFile xmlns="urn:dvb:metadata:nativeip:2024">'
+       '<NIFType>Physical Network</NIFType><ActualBroadcastNetwork><NetworkType>Satellite</NetworkType>'
+       '<SatellitePosition><OrbitalPosition>19.2</OrbitalPosition><West_East_flag>East</West_East_flag>'
+       '</SatellitePosition><NIPNetworkID>1</NIPNetworkID>'
+       '<NIPStream><LinkLayerFormat>TS</LinkLayerFormat><NIPStreamProviderName>Test &amp; Co</NIPStreamProviderName>'
+       '<NIPCarrierID>7</NIPCarrierID><NIPLinkID>0</NIPLinkID><NIPServiceID>3</NIPServiceID><DVBS2_NIPDeliveryParameters>'
+       '<Frequency>1100000</Frequency><Polarization>vertical</Polarization><Modulation_Type>8PSK</Modulation_Type>'
+       '<Roll_off>0.25</Roll_off><SymbolRate>27500</SymbolRate><FEC>3/4</FEC><input_stream_identifier>0</input_stream_identifier>'
+       '</DVBS2_NIPDeliveryParameters></NIPStream>'
+       '<NIPStream><LinkLayerFormat>GSE-Lite</LinkLayerFormat><NIPStreamProviderName>Test</NIPStreamProviderName>'
+       '<NIPCarrierID>1102</NIPCarrierID><NIPLinkID>1</NIPLinkID><NIPServiceID>0</NIPServiceID><DVBS2X_NIPDeliveryParameters>'
+       '<Frequency>1200000</Frequency><Polarization>horizontal</Polarization><Roll_off>0.05</Roll_off><SymbolRate>30000</SymbolRate>'
+       '<scrambling_sequence_index>8</scrambling_sequence_index><input_stream_identifier>5</input_stream_identifier>'
+       '</DVBS2X_NIPDeliveryParameters></NIPStream></ActualBroadcastNetwork>'
+       '<OtherBroadcastNetwork><SatellitePosition><OrbitalPosition>5</OrbitalPosition><West_East_flag>West</West_East_flag>'
+       '</SatellitePosition><NIPNetworkID>2</NIPNetworkID><NIPStream><LinkLayerFormat>GSE-Lite</LinkLayerFormat>'
+       '<NIPCarrierID>9</NIPCarrierID><DVBS2X_NIPDeliveryParameters><Frequency>1150000</Frequency>'
+       '<Polarization>vertical</Polarization><SymbolRate>20000</SymbolRate><input_stream_identifier>0</input_stream_identifier>'
+       '</DVBS2X_NIPDeliveryParameters></NIPStream></OtherBroadcastNetwork></NetworkInformationFile>').encode()
 guide_list = ('<?xml version="1.0" encoding="UTF-8"?><NIPContentGuideManifest xmlns="urn:dvb:metadata:nativeip:2024">'
               '<GuideSchedule><GuideSession><TagRef dataSegmentation="CoreSet">http://dvb.gw/guide/tva.xml</TagRef>'
               '</GuideSession></GuideSchedule></NIPContentGuideManifest>').encode()
@@ -423,7 +446,9 @@ guide = today(('<?xml version="1.0" encoding="UTF-8"?><TVAMain xmlns="urn:tva:me
 ann = Session("224.0.23.14", 3937)
 ann.send([("http://dvb.gw/lists/test.xml", "application/vnd.dvb.dvbisl+xml", service_list),
           ("urn:dvb:metadata:nativeip:ServiceInformationFile", "application/xml+dvb-nip-sif", sif),
-          ("urn:dvb:metadata:nativeip:ContentGuide", "application/xml+dvb-nip-cgm", guide_list)])
+          ("urn:dvb:metadata:nativeip:ContentGuide", "application/xml+dvb-nip-cgm", guide_list)] +
+         ([("urn:dvb:metadata:nativeip:NetworkInformationFile", "application/xml+dvb-nip-nif", nif)]
+          if "nif" in sys.argv[3:] else []))
 lg = Session("225.0.0.2", 5004)
 gd = Session("225.0.0.2", 5005, symbol=64)
 gd_toi = gd.table([("http://dvb.gw/guide/tva.xml", "application/gzip+dvb-i-rm", guide)])[0]

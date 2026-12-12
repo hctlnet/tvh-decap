@@ -140,6 +140,21 @@ what a stage after it unpacks, such as the frames of a DAB ensemble that a
 receiver hands on. A host keeps looking inside it, but makes no mux of that
 find alone: the ensemble is found at the chain of both stages.
 
+A find with `DECAP_FOUND_CARRIER` is no stream of the input but a carrier of
+the broadcast network as the input describes it - the network information
+file of DVB-NIP (ETSI TS 103 876 8.4.2) does it as a NIT does. Its field
+`carrier` (`decap_carrier_t`) says what a tuner needs: the system, the
+position of the satellite, frequency, polarisation, symbol rate, modulation,
+code rate, roll-off, the input stream, the scrambling sequence index, and
+for a stream in MPE the ids of the transport stream and of the service. Its
+address is a key of the carrier that no stage opens (`carrier=12441000V`),
+its label the provider. It always carries `DECAP_FOUND_TOLD` as well, so a
+host built before carriers were told lists it and makes nothing of it; a
+host reads `carrier` only with the flag (a plugin built before it was added
+does not have the field). What a host makes of it is its own: tvheadend
+treats it as an entry of a NIT - a new mux when the network discovers muxes
+and the position is the one of the network.
+
 ### Options in an address
 
 A field of an address may be an option of the stage rather than part of what

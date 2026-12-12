@@ -50,6 +50,7 @@
 #define NIP_GUIDES       4                /* documents of a content guide */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
+#define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
                                            * of a stream of 24 Mbit/s */
@@ -68,7 +69,7 @@
 
 /* what a file is taken for (the tag of flute_file_t) */
 enum { NIP_F_PLAYLIST = 1, NIP_F_LIST, NIP_F_SEGMENT, NIP_F_INIT, NIP_F_INIT2, NIP_F_LOGO,
-       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF };
+       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF };
 
 /* a service of the service list */
 typedef struct nip_service {
@@ -201,6 +202,8 @@ struct nip {
   int            nmasters;
 
   int            prefer_dash;   /* of a presentation that comes as HLS and as DASH: DASH is taken */
+  uint32_t       carriers[NIP_CARRIERS];        /* a probe: the carriers told (sums of what was told) */
+  int            ncarriers;
 
   /* run */
   nip_session_t *me;
@@ -487,6 +490,137 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
       continue;
     nip_copyn(nt->text, sizeof(nt->text), p, (size_t)(e - p));
     n->nnotes++;
+  }
+}
+
+/* the text of an element of s as a number (0 none) */
+static long
+nip_child_num ( xml_span_t s, const char *name )
+{
+  char v[32];
+
+  return xml_child_text(s, name, v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+}
+
+/* the delivery parameters of a NIP stream of the network information file
+ * into c: 1 when it has those of a system known here */
+static int
+nip_nif_delivery ( xml_span_t st, decap_carrier_t *c, char *modulation, size_t mlen, char *fec, size_t flen )
+{
+  static const struct { const char *element; const char *system; } kinds[] = {
+    { "DVBS2X_NIPDeliveryParameters", "DVB-S2X" },
+    { "DVBS2_NIPDeliveryParameters", "DVB-S2" },
+    { "DVBT2_NIPDeliveryParameters", "DVB-T2" },
+  };
+  xml_span_t s;
+  xml_span_t tag;
+  xml_span_t dp;
+  char v[32];
+  size_t i;
+
+  for (i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+    s = st;
+    if (xml_next(&s, kinds[i].element, &tag, &dp))
+      break;
+  }
+  if (i == sizeof(kinds) / sizeof(kinds[0]))
+    return 0;
+  c->system = kinds[i].system;
+  /* (the frequency in 10 kHz, the symbol rate in thousands, as the
+   * descriptors of a NIT have them; DVB-T2: the centre frequency in Hz) */
+  if (i == 2) {
+    c->frequency = (uint32_t)(nip_child_num(dp, "centre_frequency") / 1000);
+    return c->frequency != 0;
+  }
+  c->frequency = (uint32_t)nip_child_num(dp, "Frequency") * 10;
+  c->symbol_rate = (uint32_t)nip_child_num(dp, "SymbolRate") * 1000;
+  if (xml_child_text(dp, "Polarization", v, sizeof(v)))
+    c->polarisation = v[0] == 'h' || v[0] == 'H' ? 'H' : v[0] == 'v' || v[0] == 'V' ? 'V' :
+                      v[0] == 'l' || v[0] == 'L' ? 'L' : v[0] == 'r' || v[0] == 'R' ? 'R' : 0;
+  if (xml_child_text(dp, "Modulation_Type", modulation, mlen) && modulation[0])
+    c->modulation = modulation;
+  if (xml_child_text(dp, "FEC", fec, flen) && fec[0])
+    c->fec = fec;
+  if (xml_child_text(dp, "Roll_off", v, sizeof(v)) && v[0])
+    c->rolloff = (int)(strtod(v, NULL) * 100 + 0.5);
+  if (xml_child_text(dp, "input_stream_identifier", v, sizeof(v)) && v[0])
+    c->stream = (int)strtol(v, NULL, 10);
+  if (xml_child_text(dp, "scrambling_sequence_index", v, sizeof(v)) && v[0])
+    c->pls_code = (int)strtol(v, NULL, 10);
+  return c->frequency != 0;
+}
+
+/* the network information file (ETSI TS 103 876 8.4.2): the NIP streams of
+ * the broadcast network and their carriers, told to the host as it takes
+ * those of a NIT - each once (again when it is described otherwise) */
+static void
+nip_nif ( nip_t *n, const char *txt, size_t len )
+{
+  static const char *const nets[] = { "ActualBroadcastNetwork", "OtherBroadcastNetwork" };
+  xml_span_t doc;
+  xml_span_t tag;
+  xml_span_t net;
+  xml_span_t s;
+  xml_span_t st;
+  xml_span_t pos;
+  decap_carrier_t c;
+  char modulation[16];
+  char fec[8];
+  char provider[64];
+  char key[48];
+  char v[32];
+  uint32_t sum;
+  long network;
+  int orbital;
+  size_t k;
+  int i;
+
+  for (k = 0; k < sizeof(nets) / sizeof(nets[0]); k++) {
+    doc = (xml_span_t){ txt, txt + len };
+    while (xml_next(&doc, nets[k], &tag, &net)) {
+      network = nip_child_num(net, "NIPNetworkID");
+      orbital = DECAP_ORBITAL_NONE;
+      s = net;
+      if (xml_next(&s, "SatellitePosition", &tag, &pos) && xml_child_text(pos, "OrbitalPosition", v, sizeof(v))) {
+        orbital = (int)(strtod(v, NULL) * 10 + 0.5);
+        if (xml_child_text(pos, "West_East_flag", v, sizeof(v)) && (v[0] == 'W' || v[0] == 'w'))
+          orbital = -orbital;
+      }
+      s = net;
+      while (xml_next(&s, "NIPStream", &tag, &st)) {
+        memset(&c, 0, sizeof(c));
+        c.orbital = orbital;
+        c.stream = -1;
+        c.pls_code = -1;
+        c.actual = k == 0;
+        if (!nip_nif_delivery(st, &c, modulation, sizeof(modulation), fec, sizeof(fec)))
+          continue;
+        if (xml_child_text(st, "LinkLayerFormat", v, sizeof(v)) && !strcmp(v, "TS")) {
+          c.ts_ids = 1;
+          c.onid = (uint16_t)network;
+          c.tsid = (uint16_t)nip_child_num(st, "NIPCarrierID");
+          c.sid = (uint16_t)nip_child_num(st, "NIPServiceID");
+        }
+        provider[0] = '\0';
+        xml_child_text(st, "NIPStreamProviderName", provider, sizeof(provider));
+        snprintf(key, sizeof(key), "carrier=%u%c", c.frequency, c.polarisation ? c.polarisation : 'X');
+        if (c.stream > 0)
+          snprintf(key + strlen(key), sizeof(key) - strlen(key), "-%d", c.stream);
+        if (c.ts_ids)
+          snprintf(key + strlen(key), sizeof(key) - strlen(key), ":%u", c.sid);
+        sum = decap_crc32_mpeg(0xffffffffu, (const uint8_t *)key, strlen(key));
+        sum = decap_crc32_mpeg(sum, (const uint8_t *)provider, strlen(provider));
+        sum ^= c.symbol_rate ^ ((uint32_t)c.rolloff << 24) ^ ((uint32_t)c.actual << 31) ^
+               (uint32_t)(c.orbital & 0xffff) ^ (c.modulation ? 0x1000 : 0) ^ (c.fec ? 0x2000 : 0);
+        for (i = 0; i < n->ncarriers && n->carriers[i] != sum; i++)
+          ;
+        if (i < n->ncarriers)
+          continue;
+        if (n->ncarriers < NIP_CARRIERS)
+          n->carriers[n->ncarriers++] = sum;
+        n->ops.carrier(n->opaque, &c, key, provider);
+      }
+    }
   }
 }
 
@@ -1833,6 +1967,12 @@ nip_want_kind ( void *opaque, flute_file_t *f )
     f->tag = (void *)(intptr_t)NIP_F_SIF;
     return 1;
   }
+  /* a probe: the network information, for the carriers of the network */
+  if (n->port == 0 && n->ops.carrier != NULL && !strncmp(f->type, "application/xml+dvb-nip-nif", 27) &&
+      f->length <= NIP_PLAYLIST) {
+    f->tag = (void *)(intptr_t)NIP_F_NIF;
+    return 1;
+  }
   if (n->port == 0)
     return 0;
   /* the guide: the list of its documents, and the documents - large files
@@ -2339,6 +2479,9 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
     nip_sif(n, (const char *)data, len);
     if (n->port != 0)
       nip_names(n);
+    break;
+  case NIP_F_NIF:
+    nip_nif(n, (const char *)data, len);
     break;
   case NIP_F_GUIDES:
     nip_guide_list(n, (const char *)data, len);
