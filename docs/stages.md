@@ -150,6 +150,11 @@ plays it 6.7 % too slow), and few players decode it right from LATM.
   `out_pids()`). Where it was not, they leave it in ADTS and tell the host
   once.
 - A field of the address, `aac=adts`, `aac=latm` or `aac=lc`, can choose.
+  `aac=lc+latm` (libdvbdab 2.11 or later) gives both: AAC-LC as the audio
+  of a service, and the frames as they came, in LATM, as a second audio
+  stream after it - for a host that turns them into something without loss
+  (FLAC for its clients, say), while players that take the first audio
+  stream play AAC-LC.
   It is an option of the stage (`decap_stage_t.options`), not part of what
   the stream is: a probe reports the address without it, and a host
   identifies the stream by its address without such fields

@@ -63,6 +63,7 @@ main ( void )
   same(&st, "pid=1234;pad=12;bit=0;inv=0;aac=latm", "pid=1234;pad=12;bit=0;inv=0");
   same(&st, "aac=latm;pid=1234", "pid=1234");
   same(&st, "pid=1234;aac=lc;bit=0", "pid=1234;bit=0");
+  same(&st, "pid=1234;aac=lc+latm", "pid=1234");
   same(&st, "aac=adts", "");
   same(&st, "98.4;deemph=75;aac=lc", "98.4");
   same(&st, "239.1.2.3:1234", "239.1.2.3:1234");
