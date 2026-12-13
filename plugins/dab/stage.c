@@ -119,8 +119,11 @@ dab_stage_ts ( void *opaque, const uint8_t *data, size_t len )
  * the library can do that (built with its transcoder), for the services
  * someone takes (out_pids). A field of the address may say otherwise:
  * "aac=adts" - as it is, in ADTS; "aac=latm" - as it is, in LATM with its
- * frame length; "aac=lc" - AAC-LC, or the stage does not open. Returns 0
- * when the field is there and not one of these.
+ * frame length; "aac=lc" - AAC-LC, or the stage does not open; "aac=lc+latm"
+ * - AAC-LC, and as it is in LATM in a second audio stream of the service, for
+ * a host that makes something without loss of it (libdvbdab 2.11 or later,
+ * else the stage does not open). Returns 0 when the field is there and not
+ * one of these.
  */
 static int
 dab_aac_output ( const decap_host_t *h, const char *address, int *aac )
@@ -143,6 +146,10 @@ dab_aac_output ( const decap_host_t *h, const char *address, int *aac )
     *aac = DVBDAB_AAC_LATM;
   else if (!strcmp(f, "lc") && dvbdab_aac_transcode())
     *aac = DVBDAB_AAC_TRANSCODE;
+#ifdef DVBDAB_HAVE_AAC_LC_AND_LATM
+  else if (!strcmp(f, "lc+latm") && dvbdab_aac_transcode())
+    *aac = DVBDAB_AAC_LC_AND_LATM;
+#endif
   else
     return 0;
   return 1;
