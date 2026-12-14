@@ -145,6 +145,9 @@ The rules of the interface are set out in [docs/interface.md](docs/interface.md)
   them
 - [docs/testing.md](docs/testing.md): the tests and the format of the cases
   file
+- [docs/tested-streams.md](docs/tested-streams.md): the streams by satellite the
+  stages were tested with (DVB-NIP, TS in UDP, TS piped in a PID, T2-MI, MicroMPX,
+  audio in RTP); the DAB ensembles are listed in libdvbdab
 
 ## Limits
 
