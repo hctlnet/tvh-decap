@@ -26,7 +26,10 @@
 /*
  * The datagrams (IP packets) of MPE: datagram sections (table ID 0x3E) in
  * the TS packets of a PID, put together across packets, with their CRC-32
- * checked. Plain computation: no tvheadend state, no locks.
+ * checked. A section whose CRC-32 is wrong is taken all the same when it
+ * carries a whole UDP datagram whose checksums hold (some senders write a
+ * wrong CRC-32 into every section). Plain computation: no tvheadend state,
+ * no locks.
  */
 
 typedef struct mpe_datagram {
@@ -43,6 +46,8 @@ typedef struct mpe_counts {
   uint64_t sections;             /* datagram sections taken */
   uint64_t errors;               /* of them dropped: a wrong CRC-32, a length
                                     that does not fit */
+  uint64_t crc_udp;              /* of them with a wrong CRC-32, taken by the
+                                    checksums of their UDP datagram */
   uint64_t scrambled;            /* of them with a scrambled payload */
   uint64_t lost;                 /* sections cut by a continuity error */
 } mpe_counts_t;
