@@ -27,11 +27,13 @@
 #include "mpe.h"
 
 typedef struct mpe_stage {
+  const decap_host_t *host;
   int            pid;
   mpe_t         *mpe;
   decap_out_cb_t out;
   void          *opaque;
   uint64_t       datagrams;     /* given */
+  int            crc_told;      /* that the CRC-32 of its sections is wrong */
 } mpe_stage_t;
 
 static int
@@ -55,12 +57,12 @@ mpe_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
   const long pid = decap_addr_num(address, "pid");
   mpe_stage_t *m;
 
-  (void)h;
   if (pid < 0 || pid > 0x1fff)
     return NULL;
   m = calloc(1, sizeof(*m));
   if (m == NULL)
     return NULL;
+  m->host = h;
   m->pid = (int)pid;
   m->out = out;
   m->opaque = opaque;
@@ -90,6 +92,14 @@ mpe_stage_feed ( void *inst, const decap_unit_t *u )
   mpe_stage_t *m = inst;
 
   mpe_feed(m->mpe, u->data, u->len, m->pid, mpe_stage_datagram, m);
+  /* (told once: the sender writes a wrong CRC-32, and the sections are
+   * taken by the checksums of their UDP datagrams) */
+  if (!m->crc_told && mpe_counts(m->mpe)->crc_udp) {
+    m->crc_told = 1;
+    if (m->host != NULL && m->host->log != NULL)
+      m->host->log(m->host->ctx, 6, "mpe: PID %d: the CRC-32 of its sections is wrong; they are taken "
+                   "by the checksums of their UDP datagrams", m->pid);
+  }
 }
 
 /* datagram sections in, IP datagrams out; the sections cut by a loss and
@@ -190,17 +200,22 @@ mpe_probe_feed ( void *probe, const decap_unit_t *u )
   mpe_pids_feed(&p->pids, u->data, u->len, mpe_probe_datagram, p);
 }
 
-/* what the PID carried: its IP traffic, or that its datagrams are no IP, or
- * that its sections are scrambled; NULL: no datagram section got whole */
+/* what the PID carried: its IP traffic (and that the CRC-32 of its sections
+ * is wrong, when they were taken by their UDP checksums), or that its
+ * datagrams are no IP, or that its sections are scrambled; NULL: no
+ * datagram section got whole */
 static const char *
 mpe_probe_info ( const mpe_pid_t *mp, char *info, size_t len )
 {
   const mpe_probe_pid_t *pp = mp->user;
   const mpe_counts_t *c = mpe_counts(mp->mpe);
+  size_t n;
 
   if (pp && pp->ip) {
-    if (decap_ip_text(&pp->st, pp->last - pp->first, info, len) == 0)
-      snprintf(info, len, "IP");
+    if ((n = decap_ip_text(&pp->st, pp->last - pp->first, info, len)) == 0)
+      n = (size_t)snprintf(info, len, "IP");
+    if (c->crc_udp && n < len)
+      snprintf(info + n, len - n, "; CRC-32 wrong, taken by the UDP checksum");
   } else if (pp && pp->other) {
     snprintf(info, len, "no IP");
   } else if (c->scrambled) {

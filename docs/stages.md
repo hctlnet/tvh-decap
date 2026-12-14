@@ -101,6 +101,21 @@ A PID whose sections are scrambled, or whose datagrams are no IP, is a find
 too, with that as its info: there is nothing below it, and the user sees
 why.
 
+## mpe: sections with a wrong CRC-32
+
+A datagram section that says it has a CRC-32 (section syntax indicator 1)
+must carry it right (EN 301 192 7.1 by ISO/IEC 13818-6; TR 101 202 annex B:
+"present and correct"); one whose CRC-32 is wrong is dropped. It is taken
+all the same when it carries a whole UDP datagram whose checksums hold:
+IPv4 that is not fragmented, with its header checksum, or IPv6 without
+extension headers, and a UDP checksum that is present and right - it covers
+the whole datagram with its addresses. One sender (10.0E 11221 V, PID 701,
+the EDI of a DAB ensemble) writes a wrong CRC-32 into every section while
+each datagram in them holds. A datagram without a UDP checksum (0 in IPv4),
+a fragment or another protocol stays dropped. The stage says so once in the
+log of the host, and the info of a find of the PID ends with "CRC-32 wrong,
+taken by the UDP checksum".
+
 ## pid-ts: a TS piped in a PID, and BISS
 
 `pid-ts` unpacks a TS piped in a PID (data piping, EN 301 192), which
