@@ -20,7 +20,8 @@ gse / udp-ts 239.1.2.3:1234                             # a TS in UDP in GSE
 Every stage also has a **probe**, which finds what a stream holds: the input
 streams of a transponder, the multicast groups in a PID, the services of a
 DVB-NIP stream. A host uses the probes to discover chains, and the stages to
-receive them.
+receive them. A probe can also tell carriers that a stream describes, such as
+the NIP streams of a DVB-NIP network, for the host to tune.
 
 tvh-decap was written for tvheadend-ng, a line of Tvheadend in which such streams
 are sub-muxes. It does not depend on Tvheadend:
@@ -41,9 +42,9 @@ are sub-muxes. It does not depend on Tvheadend:
 | `pid-ts` ¹ | TS → TS | a TS piped in a PID (data piping, EN 301 192), optionally descrambled with a given BISS-1 key |
 | `rtp-mpa` ¹ | IP → TS | MPEG audio or AAC in RTP, with RDS from UECP frames |
 | `sap` ¹ | – | SAP/SDP announcements that name the streams of a sender |
-| `dab-edi`, `dab-eti`, `dab-tsni` ¹ | IP/TS → TS | DAB ensembles as EDI, ETI-NA or TS NI, through [libdvbdab](https://github.com/hctlnet/libdvbdab) |
+| `dab-edi`, `dab-eti`, `dab-tsni` ¹ | IP/TS → TS | DAB ensembles as EDI, ETI-NA or TS NI, through [libdvbdab](https://github.com/hctlnet/libdvbdab); the option `aac=` chooses how DAB+ audio comes out |
 | `ext` ¹ | IP → TS | an external command, for formats that only their maker's software decodes (such as MicroMPX) |
-| `nip` ¹ | IP → TS | DVB-NIP (ETSI TS 103 876): HLS services over FLUTE, with names, logos and an EIT schedule from the content guide |
+| `nip` ¹ | IP → TS | DVB-NIP (ETSI TS 103 876): HLS and MPEG-DASH services over FLUTE, with names, logos and an EIT schedule from the content guide; the carriers of its network information file |
 
 ¹ a plugin (a shared library in `plugins/`); the others are part of the library.
 
@@ -60,7 +61,7 @@ receivers in a separate plugin:
   plugin (its `pid-ts` stage descrambles BISS);
 - zlib, for `nip`;
 - optional: [libdvbdab](https://github.com/hctlnet/libdvbdab) 2.9.1 or later,
-  for the DAB plugin;
+  for the DAB plugin (2.11 or later for `aac=lc+latm`);
 - Python 3, for the tests.
 
 ## Building
@@ -127,6 +128,9 @@ The rules of the interface are set out in [docs/interface.md](docs/interface.md)
 - which calls may come from which thread, and what may block;
 - the optional functions a stage may have: `signal()`, `stats()`, `side()`,
   `in_pids()`, `out_pids()`;
+- options in an address, which change how a stream comes out and not which
+  stream it is (`decap_stage_t.options`);
+- carriers told by a probe (`DECAP_FOUND_CARRIER`);
 - how plugins are loaded and checked.
 
 ## Documentation
@@ -144,9 +148,10 @@ The rules of the interface are set out in [docs/interface.md](docs/interface.md)
 
 ## Limits
 
-- `nip` reads HLS presentations with a master playlist. It does not read DASH
-  or FLUTE sessions with a FEC code. When a segment of MP4 fragments is
-  missing, no other variant takes its place.
+- `nip` reads HLS presentations with a master playlist, and of an MPEG-DASH
+  presentation the first period. It does not read FLUTE sessions with a FEC
+  code. When a segment of MP4 fragments is missing, no other variant takes
+  its place.
 - `pid-ts` was tested with streams made from real ones, not with a real
   carrier.
 - Breaking a key is no part of this: BISS descrambling needs the key the
