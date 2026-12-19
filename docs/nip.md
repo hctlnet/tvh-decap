@@ -92,6 +92,17 @@ a file whose address the segment template of a representation makes
 segments, and the number (or time) in the address is its place. From there
 on a representation goes the way of a media playlist of HLS.
 
+The audio of a video segment is the segment of the same number. With
+`$Time$` there are no numbers, and each representation counts in its own
+time base: it is the one that starts nearest, within half a segment.
+
+Nothing tells that a sender began its numbers anew. It is taken to have
+done so when a table lists another file for a segment that was listed
+already (by its Content-MD5, else its length), when a number is far behind
+all that are known, or when segments before the newest one come one after
+the other: two whose files are younger than that of the newest one, four
+otherwise. The segments until then are lost.
+
 A service that comes as both, HLS and DASH of the same segments in one
 session (SES on 19.2E sends each of its services so), is one service: a probe
 tells it as HLS and says that it comes as DASH too, and a run takes HLS -

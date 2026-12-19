@@ -39,7 +39,8 @@
 #define NIP_SESSIONS     64               /* media sessions of a stream */
 #define NIP_SERVICES     256              /* entries of the service lists */
 #define NIP_MASTERS      32               /* presentations of a stream */
-#define NIP_SESSION_MEDIA 6               /* media playlists of a session */
+#define NIP_SESSION_MEDIA 6               /* media playlists of a session (besides them: the
+                                           * representations of DASH) */
 #define NIP_PENDING      40               /* segments held until their turn ... */
 #define NIP_PENDING_BYTES (256u << 20)    /* ... and their bytes at most */
 #define NIP_BYTES        (96u << 20)      /* the files collected at once */
@@ -116,9 +117,23 @@ typedef struct nip_seen {
 typedef struct nip_session {
   uint32_t   group;
   uint16_t   port;
-  nip_seen_t media[NIP_SESSION_MEDIA];
+  nip_seen_t media[NIP_SESSION_MEDIA + DASH_REPS];
   int        nmedia;
+  int        ndash;             /* ... how many of them are of DASH */
 } nip_session_t;
+
+/* the segments of a representation of DASH that the file tables told, with
+ * the file each one is */
+typedef struct nip_rep {
+  hls_media_t media;
+  struct nip_rep_file {
+    uint32_t toi;
+    uint64_t length;            /* 0 the table did not say it */
+    char     md5[32];           /* "" likewise */
+  }           file[HLS_SEGMENTS];
+  uint64_t    back;             /* the segment last told that is before the newest one ... */
+  int         nback;            /* ... and how many such came one after the other */
+} nip_rep_t;
 
 /* a presentation: its master playlist - or its MPD, whose representations
  * are put as the variants and audio renditions of a master playlist, each
@@ -130,7 +145,7 @@ typedef struct nip_master {
   uint32_t     told;            /* a probe: what was told of it (a sum of that), 0 nothing yet */
   int          at;              /* ... and at which session (its place + 1), 0 none yet */
   dash_mpd_t  *dash;            /* of DASH: what the MPD says, NULL a master playlist */
-  hls_media_t *dash_media[DASH_REPS];   /* ... the segments of each representation, NULL none yet */
+  nip_rep_t   *rep[DASH_REPS];  /* ... the segments of each representation, NULL none yet */
 } nip_master_t;
 
 /* a segment that came whole and waits for its turn */
@@ -1737,6 +1752,34 @@ nip_emit_ts ( nip_t *n )
   }
 }
 
+/* the audio segment that goes with a video segment, in the list of the
+ * audio: the one of its number - or, where the addresses have the times,
+ * the one that starts nearest to it, within half of it (the segments of
+ * both are not cut at the very same time); as many as it has: none */
+static int
+nip_audio_of ( const hls_media_t *ad, const hls_media_t *md, const hls_segment_t *sg )
+{
+  const uint64_t half = sg->ms ? sg->ms * (uint64_t)500 : 500000;
+  uint64_t d;
+  uint64_t least = half + 1;
+  int best = ad->nsegments;
+  int k;
+
+  for (k = 0; k < ad->nsegments; k++) {
+    if (!md->by_time || !ad->by_time) {
+      if (ad->segment[k].seq == sg->seq)
+        return k;
+      continue;
+    }
+    d = ad->segment[k].seq > sg->seq ? ad->segment[k].seq - sg->seq : sg->seq - ad->segment[k].seq;
+    if (d < least) {
+      least = d;
+      best = k;
+    }
+  }
+  return best;
+}
+
 /* MP4 fragments: what waits and has its turn goes out, the segments in the order of the
  * media playlist. One that the playlist had before one that waits and that
  * did not come is lost - the next goes */
@@ -1772,12 +1815,10 @@ nip_emit_mp4 ( nip_t *n )
       continue;
     }
     {
-      /* its audio: the segment of the same number in the other list */
+      /* its audio: a segment of the other list */
       ja = -1;
       if (audio && n->trk[1].have) {
-        for (k = 0; k < ad->nsegments; k++)
-          if (ad->segment[k].seq == sg->seq)
-            break;
+        k = nip_audio_of(ad, md, sg);
         if (k < ad->nsegments) {
           ja = nip_pending_find(n, ad->segment[k].url);
           /* (the segment of the video itself: no audio of its own) */
@@ -2122,6 +2163,7 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
   nip_copy(n->trk[0].url, sizeof(n->trk[0].url), m->master.variant[v].url);
   n->master = (int)(m - n->masters);
   nip_copy(n->pres_url, sizeof(n->pres_url), m->url);
+  n->encrypted = 0;             /* (that was of what it had before: nip_media says it anew) */
   /* its audio: the rendition of its group that is the default, else the
    * first (one whose playlist is that of the variant is in its segments) */
   for (i = 0; i < m->master.naudios; i++) {
@@ -2184,22 +2226,46 @@ nip_choose ( nip_t *n )
     nip_take(n, &n->masters[best], bv);
 }
 
+/* the presentation began anew: it begins again with the first segment that
+ * is here */
+static void
+nip_anew ( nip_t *n )
+{
+  int k;
+
+  nip_log(n, 4, "nip: %s: its presentation started anew", n->name[0] ? n->name : "service");
+  n->started = 0;
+  n->have_last = 0;
+  n->alt_now = -1;
+  /* (its segments may have the names of those that went out before:
+   * those are forgotten, and the next one that goes out is the first
+   * that is looked at) */
+  n->ndone = 0;
+  n->donepos = 0;
+  /* (what the numbers of the other variants are is learnt anew) */
+  for (k = 0; k < n->nalt; k++)
+    n->alt[k].mapped = 0;
+  nip_cc_gap(n);
+}
+
 /* a media playlist of a session (location; md what it lists) - or the
  * segments a representation of DASH has so far, as such a list: with
  * segments it tells what its session carries; a run takes it for the
- * rendition or the variant it is of */
+ * rendition or the variant it is of. anew: its numbers are known to have
+ * begun anew */
 static void
-nip_media ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t *md )
+nip_media ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t *md, int dash, int anew )
 {
   nip_seen_t *sn;
   uint64_t before;
   uint64_t last;
   int had;
   int i;
-  int k;
 
-  if (nip_seen(s, location) == NULL && s->nmedia < NIP_SESSION_MEDIA && md->nsegments > 0) {
+  if (nip_seen(s, location) == NULL && md->nsegments > 0 &&
+      (dash ? s->ndash < DASH_REPS : s->nmedia - s->ndash < NIP_SESSION_MEDIA)) {
     sn = &s->media[s->nmedia++];
+    s->ndash += dash;
     nip_copy(sn->url, sizeof(sn->url), location);
     sn->fmp4 = md->map[0] != '\0' || nip_ext(md->segment[0].url, ".m4s");
     sn->encrypted = md->encrypted != 0;
@@ -2216,21 +2282,8 @@ nip_media ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t 
     t->have = t->media.nsegments > 0;
     /* (its numbers went back behind what the list had: the sender started
      * the presentation anew - it begins again with the first that is here) */
-    if (i == 0 && t->have && n->started && t->media.segment[t->media.nsegments - 1].seq < before) {
-      nip_log(n, 4, "nip: %s: its presentation started anew", n->name[0] ? n->name : "service");
-      n->started = 0;
-      n->have_last = 0;
-      n->alt_now = -1;
-      /* (its segments may have the names of those that went out before:
-       * those are forgotten, and the next one that goes out is the first
-       * that is looked at) */
-      n->ndone = 0;
-      n->donepos = 0;
-      /* (what the numbers of the other variants are is learnt anew) */
-      for (k = 0; k < n->nalt; k++)
-        n->alt[k].mapped = 0;
-      nip_cc_gap(n);
-    }
+    if (n->started && (anew || (i == 0 && t->have && t->media.segment[t->media.nsegments - 1].seq < before)))
+      nip_anew(n);
     /* (encrypted: no key is to be had here - nothing is made of it) */
     if (t->media.encrypted && !n->encrypted) {
       n->encrypted = 1;
@@ -2277,7 +2330,7 @@ nip_rep_url ( const nip_master_t *m, const dash_rep_t *r, char *buf, size_t len 
 static void
 nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
 {
-  hls_media_t *keep[DASH_REPS];
+  nip_rep_t *keep[DASH_REPS];
   hls_master_t *hm;
   nip_master_t *m;
   dash_mpd_t *d;
@@ -2300,11 +2353,11 @@ nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
     for (i = 0; i < d->nreps && strcmp(d->rep[i].id, m->dash->rep[k].id); i++)
       ;
     if (i < d->nreps && keep[i] == NULL)
-      keep[i] = m->dash_media[k];
+      keep[i] = m->rep[k];
     else
-      free(m->dash_media[k]);
+      free(m->rep[k]);
   }
-  memcpy(m->dash_media, keep, sizeof(keep));
+  memcpy(m->rep, keep, sizeof(keep));
   /* (new representations: the tables that were read before the MPD came
    * are read again when they come next - the segment that comes now is
    * one of them) */
@@ -2343,18 +2396,81 @@ nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
     nip_choose(n);
 }
 
+/* the file a table tells for a segment that is listed already is another
+ * one: not the same sent again, and not one whose length was not known */
+static int
+nip_rep_other ( const struct nip_rep_file *was, const flute_file_t *f )
+{
+  if (was->toi == f->toi)
+    return 0;
+  if (was->md5[0] != '\0' && f->md5[0] != '\0')
+    return strncmp(was->md5, f->md5, sizeof(was->md5) - 1) != 0;
+  return was->length != 0 && f->length != 0 && was->length != f->length;
+}
+
+static void
+nip_rep_file ( struct nip_rep_file *rf, const flute_file_t *f )
+{
+  rf->toi = f->toi;
+  rf->length = f->length;
+  nip_copy(rf->md5, sizeof(rf->md5), f->md5);
+}
+
+/* a segment before the newest one of the list that the list does not have:
+ * one that a table lists late - or the sender began its numbers anew. That
+ * is known by the next one after it (and the next ...): two files in their
+ * order that are younger than the newest one, or four (a sender that began
+ * anew altogether counts its files anew too, as one that lists its old
+ * files again does). While the service plays: what the tables list at the
+ * start comes in any order */
+static int
+nip_rep_back ( const nip_t *n, nip_rep_t *rp, const flute_file_t *f, uint64_t seq, uint64_t step )
+{
+  const int last = rp->media.nsegments - 1;
+
+  if (!n->started) {
+    rp->nback = 0;
+    return 0;
+  }
+  rp->nback = rp->nback > 0 && seq > rp->back && seq - rp->back <= step ? rp->nback + 1 : 1;
+  rp->back = seq;
+  return rp->nback >= (f->toi > rp->file[last].toi ? 2 : 4);
+}
+
+/* the numbers of the presentation began anew, and are at seq now: what its
+ * representations (all of them: one packager makes them) have from there
+ * on is of the time before */
+static void
+nip_rep_trim ( nip_master_t *m, uint64_t seq )
+{
+  nip_rep_t *rp;
+  int k;
+
+  for (k = 0; k < m->dash->nreps; k++) {
+    if ((rp = m->rep[k]) == NULL)
+      continue;
+    while (rp->media.nsegments > 0 && rp->media.segment[rp->media.nsegments - 1].seq > seq)
+      rp->media.nsegments--;
+    rp->nback = 0;
+  }
+}
+
 /* a file a table tells: is it a segment of a representation of an MPD, it
- * is put into the list of that one's segments (by its number, the latest
- * HLS_SEGMENTS of them), and the list is taken as a media playlist would be */
+ * is put into the list of that one's segments (by its number or its time,
+ * the latest HLS_SEGMENTS of them), and the list is taken as a media
+ * playlist would be */
 static void
 nip_dash_segment ( nip_t *n, const flute_file_t *f )
 {
   nip_master_t *m;
   nip_session_t *s;
+  nip_rep_t *rp;
   hls_media_t *md;
   const dash_rep_t *r;
   char url[HLS_URL];
   uint64_t num;
+  uint64_t step;
+  int anew = 0;
   int i;
   int k;
   int j;
@@ -2365,33 +2481,59 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
       r = &m->dash->rep[k];
       if ((r->kind != DASH_VIDEO && r->kind != DASH_AUDIO) || !dash_match(r, f->location, &num))
         continue;
-      if ((md = m->dash_media[k]) == NULL && (md = m->dash_media[k] = calloc(1, sizeof(*md))) == NULL)
+      if ((rp = m->rep[k]) == NULL && (rp = m->rep[k] = calloc(1, sizeof(*rp))) == NULL)
         return;
+      md = &rp->media;
+      /* (from one segment to the next: 1, or its duration - with room, they
+       * need not all be as long) */
+      step = 1;
+      if (r->by_time) {
+        num = dash_us(r, num);
+        step = dash_ms(r) ? dash_ms(r) * (uint64_t)1500 : 10000000;
+      }
+      if (md->by_time != r->by_time) {          /* (the MPD names them another way now) */
+        md->nsegments = 0;
+        md->by_time = r->by_time;
+      }
       for (j = 0; j < md->nsegments && md->segment[j].seq != num; j++)
         ;
-      if (j < md->nsegments)
-        return;                                 /* (told before: a table lists it again) */
-      /* (far behind what it has: its numbers began anew - a list of it alone) */
-      if (md->nsegments > 0 && num + 2 * HLS_SEGMENTS < md->segment[0].seq)
-        md->nsegments = 0;
+      if (j < md->nsegments) {
+        if (!nip_rep_other(&rp->file[j], f)) {
+          nip_rep_file(&rp->file[j], f);
+          return;                               /* (told before: a table lists it again) */
+        }
+        anew = 1;
+        md->nsegments = j;                      /* (it comes in there again) */
+      } else if (md->nsegments > 0 && num < md->segment[md->nsegments - 1].seq) {
+        /* (far behind what it has, or the numbers go on from there) */
+        anew = num + 2 * HLS_SEGMENTS * step < md->segment[0].seq || nip_rep_back(n, rp, f, num, step);
+      } else {
+        rp->nback = 0;
+      }
+      if (anew)
+        nip_rep_trim(m, num + step / 2);
       if (md->nsegments == HLS_SEGMENTS) {
         if (num < md->segment[0].seq)
           return;
         memmove(&md->segment[0], &md->segment[1], (HLS_SEGMENTS - 1) * sizeof(md->segment[0]));
+        memmove(&rp->file[0], &rp->file[1], (HLS_SEGMENTS - 1) * sizeof(rp->file[0]));
         md->nsegments--;
       }
-      for (j = md->nsegments; j > 0 && md->segment[j - 1].seq > num; j--)
+      for (j = md->nsegments; j > 0 && md->segment[j - 1].seq > num; j--) {
         md->segment[j] = md->segment[j - 1];
+        rp->file[j] = rp->file[j - 1];
+      }
       nip_copy(md->segment[j].url, sizeof(md->segment[j].url), f->location);
       md->segment[j].seq = num;
       md->segment[j].ms = dash_ms(r);
+      nip_rep_file(&rp->file[j], f);
       md->nsegments++;
       nip_copy(md->map, sizeof(md->map), r->init);
       md->encrypted = m->dash->encrypted;
       if ((s = nip_session(n, f->group, f->port, 1)) == NULL)
         return;
       nip_rep_url(m, r, url, sizeof(url));
-      nip_media(n, s, url, md);
+      nip_media(n, s, url, md, 1, anew);
       return;
     }
   }
@@ -2423,7 +2565,7 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
   if ((md = malloc(sizeof(*md))) == NULL)
     return;
   hls_media(txt, len, f->location, md);
-  nip_media(n, s, f->location, md);
+  nip_media(n, s, f->location, md, 0, 0);
   free(md);
 }
 
@@ -2610,7 +2752,7 @@ nip_destroy ( nip_t *n )
   for (i = 0; i < n->nmasters; i++) {
     free(n->masters[i].dash);
     for (j = 0; j < DASH_REPS; j++)
-      free(n->masters[i].dash_media[j]);
+      free(n->masters[i].rep[j]);
   }
   free(n->masters);
   free(n->au);
