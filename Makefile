@@ -51,6 +51,7 @@ $(BUILD)/plugins/ext.so: $(BUILD)/prefix.stamp
 
 # DVB-NIP: files sent with FLUTE, some of them packed with zlib
 PLUGINS    += nip
+$(BUILD)/plugins/nip.so: PLUGIN_SRC  := src/tsmux.c
 $(BUILD)/plugins/nip.so: PLUGIN_LIBS := -lz -pthread
 
 # the pid-ts stage of t2mi descrambles a BISS PID with libdvbcsa (the key
