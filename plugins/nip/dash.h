@@ -73,6 +73,10 @@ void dash_mpd ( const char *txt, size_t n, const char *url, dash_mpd_t *m );
  * do not all write the scheme the same way */
 int dash_match ( const dash_rep_t *r, const char *location, uint64_t *num );
 
+/* a time of the representation ($Time$) in microseconds: each has its own
+ * time base */
+uint64_t dash_us ( const dash_rep_t *r, uint64_t t );
+
 /* how long a segment of the representation is, milliseconds; 0 not known */
 uint32_t dash_ms ( const dash_rep_t *r );
 

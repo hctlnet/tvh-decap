@@ -507,6 +507,22 @@ ok "nip: a service that comes as HLS and as DASH in one session is one, told as 
 $NIP $T/nip-both.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipb1.ts 2> $T/nipb1.err
 $NIP $T/nip-both.ts mpe pid=600 nip "225.0.0.1:5002;format=dash" > $T/nipb2.ts 2> $T/nipb2.err
 ok "nip: ... a run takes HLS of it, and DASH with format=dash - the same access units" "$(grep -oE ", (HLS|DASH) variant" $T/nipb1.err | tail -1 | grep -oE "HLS|DASH") $(grep -oE ", (HLS|DASH) variant" $T/nipb2.err | tail -1 | grep -oE "HLS|DASH") / $(python3 test/tsinfo.py $T/nipb1.ts pes) / $(python3 test/tsinfo.py $T/nipb2.ts pes)" "HLS DASH / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
+# (the segments named by their time, which picture and sound count each in its own base)
+python3 test/mknip.py $T/nip-time.ts 600 dash dash-time
+$NIP $T/nip-time.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipt.ts 2> $T/nipt.err
+ok "nip: DASH with \$Time\$: the audio of a segment is the one that starts with it - the same access units" "$(python3 test/tsinfo.py $T/nipt.ts pes) / $(grep -oE "[0-9]+ lost" $T/nipt.err | tail -1)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts / 0 lost"
+# (eight segments, the first one before the MPD was read; the numbers begin anew before the sixth, which shows with the seventh)
+for w in restart back; do
+  python3 test/mknip.py $T/nip-$w.ts 600 dash dash-$w
+  $NIP $T/nip-$w.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipw.ts 2> $T/nipw.err
+  ok "nip: DASH whose numbers begin anew (dash-$w): it goes on with the second segment after that" "$(python3 test/tsinfo.py $T/nipw.ts pes | tail -1) / $(grep -c "its presentation started anew" $T/nipw.err)" "0x100: 150 units, first pts 1080000, h264; 0x101: 282 units, first pts 1080480, adts / 1"
+done
+# (the segments before the playlists that list them: the representations have no places of the playlists)
+python3 test/mknip.py $T/nip-reps.ts 600 dash-both reps=5 dash-first
+$NIP $T/nip-reps.ts mpe pid=600 nip 225.0.0.1:5002 > /dev/null 2> $T/nipv.err
+python3 test/mknip.py $T/nip-cenc.ts 600 dash-both cenc dash-first
+$NIP $T/nip-cenc.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipc.ts 2> $T/nipc.err
+ok "nip: a DASH of many representations, or an encrypted one, that is seen first does not take the place of HLS" "$(grep -oE ", (HLS|DASH) variant" $T/nipv.err | tail -1 | grep -oE "HLS|DASH") $(grep -oE ", (HLS|DASH) variant" $T/nipc.err | tail -1 | grep -oE "HLS|DASH") / $(python3 test/tsinfo.py $T/nipc.ts pes)" "HLS HLS / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
 ok "nip: a format that is neither hls nor dash is refused" "$($NIP $T/nip-both.ts mpe pid=600 nip "225.0.0.1:5002;format=mp4" 2>&1 >/dev/null | grep -c "does not open at")" "1"
 ok "nip: an address that is no group and port is refused" "$($NIP $T/nip.ts mpe pid=600 nip nonsense 2>&1 >/dev/null | grep -c "the stage 'nip' does not open at 'nonsense'")" "1"
 rm -rf $T; exit $rc

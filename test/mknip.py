@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
+"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [dash-time | dash-restart | dash-back] [reps=<n>] [cenc] [dash-first] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
 stream (ETSI TS 103 876), for tests: files sent with FLUTE (RFC 6726, no FEC code) to multicast groups.
 
   224.0.23.14:3937   the announcement: a DVB-I service list of three services, the service information file (with
@@ -36,6 +36,12 @@ nor one by default).
 playlists ("v/v-1.m4s", "v/init.mp4"), as SES does it on 19.2E. "same-audio" names the media playlist of the
 video of Two as the address of its audio rendition too, "same-segments" lists the segments of its video in the
 playlist of its audio.
+
+"dash-time" (with "dash") names the segments by their time ($Time$), 25000 a second for the video and 48000 for the
+audio; "dash-restart" begins their numbers from 1 again before the sixth of eight, "dash-back" numbers them from 101
+and then goes on from 51 - numbers it never used. "reps=<n>" (with "dash-both") has the MPD name n representations of
+the video, whose segments come; "cenc" encrypts the video of the MPD (it says so; the bytes are the same);
+"dash-first" sends the MPD of Two, then its segments, then the playlists of HLS.
 
 "dash" sends Two as MPEG-DASH instead: its MPD (http://dvb.gw/b/manifest.mpd, a representation "v" of the video and "a"
 of the audio, segment templates with $RepresentationID$ and $Number$: "v/v-1.m4s", "v/vinit.mp4") and the
@@ -466,7 +472,11 @@ b_master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANG
 if "same-audio" in sys.argv[3:]:
     b_master = b_master.replace(b'URI="a.m3u8"', b'URI="v.m3u8"')
 c_master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nmedia.m3u8\n'.encode()
-TMPL = 'media="$RepresentationID$/$RepresentationID$-$Number$.m4s" initialization="$RepresentationID$/$RepresentationID$init.mp4"'
+d_time = "dash-time" in sys.argv[3:]
+d_again = {"dash-restart": (0, 0), "dash-back": (100, 50)}.get(next((x for x in sys.argv[3:] if x in ("dash-restart", "dash-back")), ""))
+d_reps = int(next((x[5:] for x in sys.argv[3:] if x.startswith("reps=")), "1"))
+TMPL = ('media="$RepresentationID$/$RepresentationID$-' + ("$Time$" if d_time else "$Number$") +
+        '.m4s" initialization="$RepresentationID$/$RepresentationID$init.mp4"')
 b_mpd = ('<?xml version="1.0" encoding="UTF-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" '
          'profiles="urn:dvb:dash:profile:dvb-dash:2014" minimumUpdatePeriod="PT1S"><Period id="0" start="PT0S">'
          '<AdaptationSet contentType="video" mimeType="video/mp4"><SegmentTemplate %s startNumber="1" duration="25000" '
@@ -475,6 +485,11 @@ b_mpd = ('<?xml version="1.0" encoding="UTF-8"?><MPD xmlns="urn:mpeg:dash:schema
          '<Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/><SegmentTemplate %s startNumber="1" '
          'duration="48128" timescale="48000"/><Representation id="a" bandwidth="128000" codecs="mp4a.40.2"/>'
          '</AdaptationSet></Period></MPD>' % (TMPL, TMPL)).encode()
+V_REP = b'<Representation id="v" bandwidth="1500000" width="640" height="360" codecs="avc1.42c01e"/>'
+b_mpd = b_mpd.replace(V_REP, V_REP + b"".join(V_REP.replace(b'"v"', b'"v%d"' % i).replace(b"1500000", b"%d" % (1500000 - i * 100000))
+                                              for i in range(1, d_reps)))
+if "cenc" in sys.argv[3:]:
+    b_mpd = b_mpd.replace(V_REP, b'<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>' + V_REP)
 KEY = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYID=0x00000000000000000000000000000001\n'
 
 for n in range(1, 10):
@@ -541,10 +556,22 @@ for n in range(1, 10):
         files = files[3:]
     if dash or dash_both:
         files.insert(0, ("http://dvb.gw/b/manifest.mpd", DASHT, b_mpd))
-    if n < 4:
-        files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % n, MP4, mp4_segment(True, n)),
-                  ("http://dvb.gw/b/" + ad + "a-%d.m4s" % n, MP4, mp4_segment(False, n))]
-    b.send(files)
+    # (the numbers of DASH: by time, each in its own time base; or begun anew before the sixth segment)
+    vn = an = n
+    if d_time:
+        vn, an = n * 25000, n * 48128
+    elif d_again:
+        vn = an = n + d_again[0] if n < 6 else n - 5 + d_again[1]
+    if n < (9 if d_again else 4):
+        files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % vn, MP4, mp4_segment(True, n)),
+                  ("http://dvb.gw/b/" + ad + "a-%d.m4s" % an, MP4, mp4_segment(False, n))]
+        files += [("http://dvb.gw/b/v%d/v%d-%d.m4s" % (i, i, n), MP4, mp4_segment(True, n)) for i in range(1, d_reps)]
+    # (the MPD first, then the segments it leads to, the playlists of HLS behind them)
+    if "dash-first" in sys.argv[3:]:
+        for part in (".mpd", (".m4s", ".mp4"), ".m3u8"):
+            b.send([f for f in files if f[0].endswith(part)])
+    else:
+        b.send(files)
     # Three: encrypted
     files = [("http://dvb.gw/c/index.m3u8", M3U, c_master),
              ("http://dvb.gw/c/media.m3u8", M3U, media(max(n - 2, 0), 2 if n > 1 else 1, "seg%d.ts", extra=KEY))]

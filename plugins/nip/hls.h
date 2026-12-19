@@ -59,13 +59,14 @@ typedef struct hls_master {
 
 typedef struct hls_segment {
   char     url[HLS_URL];
-  uint64_t seq;
+  uint64_t seq;           /* its number (by_time: when it starts, microseconds) */
   uint32_t ms;            /* its duration */
 } hls_segment_t;
 
 typedef struct hls_media {
   char          map[HLS_URL];   /* the initialisation segment (EXT-X-MAP), "" none */
   int           encrypted;      /* its segments are (EXT-X-KEY with a method) */
+  int           by_time;        /* of DASH with $Time$: the segments have no numbers */
   int           nsegments;      /* the last HLS_SEGMENTS of the list */
   hls_segment_t segment[HLS_SEGMENTS];
 } hls_media_t;

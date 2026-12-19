@@ -300,6 +300,14 @@ dash_match ( const dash_rep_t *r, const char *location, uint64_t *num )
   return 1;
 }
 
+uint64_t
+dash_us ( const dash_rep_t *r, uint64_t t )
+{
+  const uint64_t ts = r->timescale ? r->timescale : 1;
+
+  return t / ts * 1000000 + t % ts * 1000000 / ts;
+}
+
 uint32_t
 dash_ms ( const dash_rep_t *r )
 {
