@@ -12,6 +12,11 @@ The other tests need no captures:
   with streams made for a case (`test/mk*.py`: MPE, many groups, T2-MI, RTP
   audio, a pipe) and what they count of them, also of copies with a packet
   lost and a byte changed;
+- `test/rtp-av.c` runs the TS side of `rtp-av` with a sender made for it,
+  whose sources start again, stop, or tell wrong times, and checks the TS and
+  how far picture and sound are apart. It has a stand-in for libavcodec, so it
+  runs where that is missing (the plugin itself is checked by
+  `test/plugins.sh` when it was built);
 - `test/iq-source.c` checks the way of samples through packets, with their
   numbers across a retuning, a lost packet, and samples a host lost;
 - the other `test/*.c` check the parsers and the GS source by themselves

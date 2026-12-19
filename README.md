@@ -41,6 +41,7 @@ are sub-muxes. It does not depend on Tvheadend:
 | `t2mi` ¹ | TS → GS | T2-MI, one stream per PLP |
 | `pid-ts` ¹ | TS → TS | a TS piped in a PID (data piping, EN 301 192), optionally descrambled with a given BISS-1 key |
 | `rtp-mpa` ¹ | IP → TS | MPEG audio or AAC in RTP, with RDS from UECP frames |
+| `rtp-av` ¹ | IP → TS | H.264 video and Opus audio in RTP, each on a port of its own of a multicast group; the audio comes out as AAC-LC |
 | `sap` ¹ | – | SAP/SDP announcements that name the streams of a sender |
 | `dab-edi`, `dab-eti`, `dab-tsni` ¹ | IP/TS → TS | DAB ensembles as EDI, ETI-NA or TS NI, through [libdvbdab](https://github.com/hctlnet/libdvbdab); the option `aac=` chooses how DAB+ audio comes out |
 | `ext` ¹ | IP → TS | an external command, for formats that only their maker's software decodes (such as MicroMPX) |
@@ -62,6 +63,7 @@ receivers in a separate plugin:
 - zlib, for `nip`;
 - optional: [libdvbdab](https://github.com/hctlnet/libdvbdab) 2.9.1 or later,
   for the DAB plugin (2.11 or later for `aac=lc+latm`);
+- optional: libavcodec with its Opus decoder and AAC encoder, for `rtp-av`;
 - Python 3, for the tests.
 
 ## Building
@@ -69,6 +71,7 @@ receivers in a separate plugin:
 ```sh
 make                                  # library, decap-run and plugins
 make DVBDAB=/opt/dvbdab               # also the DAB plugin (the prefix libdvbdab is installed in)
+make AV_LIBS="$(pkg-config --libs libavcodec libavutil)" AV_CFLAGS="$(pkg-config --cflags libavcodec)"  # also rtp-av
 make CSA_PREFIX=/usr                  # libdvbcsa elsewhere than /usr/local
 make check                            # the tests
 make install PREFIX=/usr/local
@@ -138,7 +141,8 @@ The rules of the interface are set out in [docs/interface.md](docs/interface.md)
 - [docs/interface.md](docs/interface.md): the interface between stages and a
   host
 - [docs/stages.md](docs/stages.md): each stage, its address and its probe; GS
-  input from the Neumo driver; DAB; data piping and BISS
+  input from the Neumo driver; DAB; data piping and BISS; H.264 and Opus in
+  RTP
 - [docs/nip.md](docs/nip.md): DVB-NIP: what is read, how missing segments are
   handled, names, guide and logos
 - [docs/ext.md](docs/ext.md): external commands and the formats that select

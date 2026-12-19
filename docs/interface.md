@@ -100,6 +100,7 @@ each stage at the end of a chain. Each stage counts in units of its own:
 | `pid-ts` | packets of its PID (not scrambled, without TEI) | TS packets of the pipe | packets of its PID missing by the continuity counter (those it dropped for TEI included) | - | the TS of the pipe found again by its sync bytes |
 | `dab-*` | ETI frames (dropped ones included) | TS packets | frames missing by their counter; EDI frames with lost fragments | frames with a wrong CRC of the header or the data | ETI-NA: frame sync searched for anew |
 | `rtp-mpa` | datagrams of its group | TS packets | - | incomplete UECP frames in the serial data | - |
+| `rtp-av` | datagrams of its group | TS packets | RTP packets missing by their sequence numbers | pictures' parts left out because a fragment is missing, audio packets the decoder refused, gaps in the audio | - |
 | `sap` | - | - | - | - | - |
 | `ext` | datagrams of its group | TS packets | datagrams that reached no command, because none was running or it did not read fast enough (lost in the stage, not before it) | - | the packets of the command found again after bytes that were no packets |
 | `nip` | FLUTE packets of the stream (all its sessions) | TS packets | segments of its service that did not arrive complete; files given up for lack of room | FLUTE packets whose header or place in their file does not fit | - |
@@ -188,15 +189,16 @@ stages of the library were added; 4, a warning, when the library did not load
 of it was refused.
 
 The plugins of this project are the directories in `plugins/`: `dab` (three
-stages), `ext`, `nip`, `rtp-mpa`, `sap` and `t2mi` (two stages: `t2mi` and
-`pid-ts`). In each, `stage.c` has the stages and the other files what only
-they need: how MPEG audio is carried in RTP is known in `plugins/rtp-mpa` and
-nowhere else. From the library a plugin takes `src/stage_util.c` (addresses,
-the UDP payload of a group, the clock of the host; it needs nothing but
-libc), `src/crc32.c` and what its entry in the Makefile names; the link fails
-when a symbol is missing. Nothing of a plugin is visible but
-`tvh_decap_stages()` (`plugins/plugin.map`), also nothing of a library linked
-in statically.
+stages), `ext`, `nip`, `rtp-av`, `rtp-mpa`, `sap` and `t2mi` (two stages:
+`t2mi` and `pid-ts`). In each, `stage.c` has the stages and the other files
+what only they need: how MPEG audio is carried in RTP is known in
+`plugins/rtp-mpa` and nowhere else. From the library a plugin takes
+`src/stage_util.c` (addresses, the UDP payload of a group, the clock of the
+host; it needs nothing but libc), `src/crc32.c` and what its entry in the
+Makefile names (`PLUGIN_SRC`: the writer of a TS, `src/tsmux.c`, for `nip` and
+`rtp-av`; RTP, `src/rtp.c`, for `rtp-av`); the link fails when a symbol is
+missing. Nothing of a plugin is visible but `tvh_decap_stages()`
+(`plugins/plugin.map`), also nothing of a library linked in statically.
 
 A plugin may as well be a project of its own, built against the installed
 headers and installed into the plugin directory, as tvh-decap-air is.
