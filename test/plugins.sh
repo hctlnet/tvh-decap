@@ -177,6 +177,18 @@ for o in range(0, len(d), 188):
     n += ((p[1] & 0x1f) << 8 | p[2]) == 0x101 and p[3] & 0x20 and p[4] > 0 and (p[5] & 0x90) == 0x90
 print(n)")" "1"
 ok "stats: rtp-mpa counts the datagrams of its group and the packets" "$(counted rtp-mpa $T/rtp.ts mpe pid=500 rtp-mpa 239.1.2.4:5004)" "100 in, 430 out, 0 lost, 0 errors, 0 resyncs"
+# rtp-av: H.264 and Opus on two ports of a group, the sound from another source after 6 s (the cases of its
+# timing are in test/rtp-av.c); built with libavcodec only
+if [ -e $B/plugins/rtp-av.so ]; then
+  AV="$B/decap-run --plugins $B/plugins"
+  python3 test/mkrtpav.py $T/av.ts 500 239.1.2.8 5000 12 6
+  ok "rtp-av: a group is found by what its ports carry" "$($AV --probe $T/av.ts 2>/dev/null | grep "rtp-av" | sed 's/.*rtp-av \([0-9.]*\).*bytes; /\1: /')" "239.1.2.8: Opus stereo (port 5002), H.264 High@3.1 1280x720 (port 5000); the audio as AAC"
+  $AV --info "name=Feed 1" $T/av.ts mpe pid=500 rtp-av 239.1.2.8 > $T/av.out 2> $T/av.err
+  ok "rtp-av: its TS has the video (a parameter set first) and the audio as AAC, no continuity error when a source starts again" "$(python3 test/tsinfo.py $T/av.out pes | sed 's/first pts [0-9]*, //g')" "0x101: 250 units, 000000016764; 0x102: 470 units, adts"
+  ok "rtp-av: ... and the name the host knows" "$(python3 test/tsinfo.py $T/av.out sdt | sed "s/.* name //")" "'Feed 1'"
+  ok "stats: rtp-av counts the datagrams of its group, the packets and the gap" "$(told rtp-av $T/av.err)" "936 in, 918 out, 0 lost, 1 errors, 0 resyncs"
+  ok "rtp-av: an address with a port is refused" "$($AV $T/av.ts mpe pid=500 rtp-av 239.1.2.8:5000 2>&1 >/dev/null | grep -c "the stage 'rtp-av' does not open at")" "1"
+fi
 # rtp-mpa: AAC as ADTS frames in RTP or as the frames of an audio sync stream of LATM, the clock the sampling
 # frequency or 90 kHz (nothing goes out before two packets in a row told which); the serial data of the header
 # extension: the UECP frames for every encoder are the stream for RDS

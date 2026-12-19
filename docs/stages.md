@@ -12,6 +12,7 @@ probe finds. How stages and a host work together is described in
 | `mpe` | TS into IP | `pid=<n>` | the PIDs with datagram sections, and what is in them |
 | `udp-ts` | IP into TS | `<group>:<port>` | the IPv4 multicast groups that carry a TS: plain, after RTP, or after a header of the sender (this takes two datagrams in a row with a header of the same length: a single one may be a piece of a TS file sent in pieces) |
 | `rtp-mpa` (plugin) | IP into TS | `<group>:<port>` | the groups with MPEG audio in RTP (payload type 14), or with AAC in RTP, as ADTS frames or as an LATM audio sync stream (with a dynamic payload type, and time stamps at the sampling frequency or at 90 kHz) |
+| `rtp-av` (plugin) | IP into TS | `<group>` | the groups with a port that carries H.264 or Opus in RTP, and what each of their ports is (see below) |
 | `sap` (plugin) | names only | - | session announcements (SAP with an SDP description) beside the streams of a sender of radio feeds, each naming a stream by its PID (`a=X-PID:`), group and port. Nothing is unpacked: the probe passes the name to the host (`DECAP_FOUND_NAME`), the host gives it to the sub-mux of that stream and passes it to the stage that makes it (`info()`, `"name"`), and `rtp-mpa` names the service of its TS with it |
 | `t2mi` (plugin) | TS into GS | `pid=<n>` | the PIDs with T2-MI packets; each frame belongs to the stream of its PLP (with one PLP, to the single stream, as its MATYPE says) |
 | `pid-ts` (plugin) | TS into TS | `pid=<n>[;biss=<key>]` | the PIDs whose payload is another TS, 256 of its packets in a row; `biss` descrambles the PID first (see below) |
@@ -181,3 +182,35 @@ What libdvbdab logs, its errors and warnings, goes to the log of the host.
 The DAB stages take their counters from libdvbdab
 (`dvbdab_streamer_get_stats()`, 2.5.0 or later; without it they have no
 `stats()`).
+
+## H.264 and Opus in RTP
+
+`rtp-av` takes the ports of one IPv4 multicast group as one service: the
+video as it is, the audio as AAC-LC, because receivers know no Opus in a TS.
+It is built with `make AV_LIBS=<how to link libavcodec> AV_CFLAGS=<its
+headers>`. With a libavcodec without the Opus decoder the stage finds nothing
+and does not open.
+
+Nothing announces what a port carries. The payload types are dynamic ones, so
+a port counts as H.264 or Opus only when its packets keep to the rules of that
+payload format, one after the other (`plugins/rtp-av/rtp_av.h`). A video shows
+its size only with a parameter set, which some senders repeat every 10 s; the
+stage waits up to 12 s for it.
+
+How the streams are timed:
+
+- The TS starts when each stream had a sender report (RTCP), 8 s after the
+  first stream at the latest. The reports put picture and sound exactly beside
+  each other.
+- Without a report, or with one that has no wall clock or a wall clock more
+  than 5 s off that of the other stream, a stream is timed by when its packets
+  come. A usable report that comes later corrects it.
+- A sender that starts again goes on in the TS after the last packet of the
+  one before, or where the other streams are by then, and its next report
+  corrects that. The times in the TS never go back.
+- The PCR is with the first audio stream, or with the video when there is no
+  audio. When that stream ends, the PCR goes to one that is still there, with a
+  new version of the PMT.
+
+One video and four audio streams go into the TS, at most. Audio nobody takes
+(`out_pids()`) is not coded, but for the stream that has the PCR.

@@ -294,10 +294,10 @@ ts_pes_out ( ts_pes_t *p, const uint8_t *au, size_t n, uint64_t pts, uint64_t dt
     pkt[0] = 0x47;
     pkt[1] = (uint8_t)((first ? 0x40 : 0) | ((p->pid >> 8) & 0x1f));
     pkt[2] = (uint8_t)p->pid;
-    /* the adaptation field: a PCR and the random access flag at the start,
-     * stuffing in the last packet */
+    /* the adaptation field: a PCR and the flags at the start, stuffing in
+     * the last packet */
     af = 0;
-    if (first && (with_pcr || random_access))
+    if (first && (with_pcr || random_access || p->discontinuity))
       af = with_pcr ? 8 : 2;
     room = 184 - af;
     if (left < room)
@@ -308,7 +308,8 @@ ts_pes_out ( ts_pes_t *p, const uint8_t *au, size_t n, uint64_t pts, uint64_t dt
     if (af) {
       pkt[l++] = (uint8_t)(af - 1);
       if (af > 1) {
-        pkt[l++] = (uint8_t)((first && random_access ? 0x40 : 0) | (first && with_pcr ? 0x10 : 0));
+        pkt[l++] = (uint8_t)((first && p->discontinuity ? 0x80 : 0) | (first && random_access ? 0x40 : 0) |
+                             (first && with_pcr ? 0x10 : 0));
         if (first && with_pcr && af >= 8) {
           const uint64_t base = pcr & 0x1ffffffffULL;
           pkt[l++] = (uint8_t)(base >> 25);
@@ -326,6 +327,7 @@ ts_pes_out ( ts_pes_t *p, const uint8_t *au, size_t n, uint64_t pts, uint64_t dt
       memcpy(pkt + l, hdr, hl);
       l += hl;
       first = 0;
+      p->discontinuity = 0;
     }
     take = 188 - l;
     if (take > n - off)

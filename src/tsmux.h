@@ -17,16 +17,16 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef NIP_TSMUX_H
-#define NIP_TSMUX_H
+#ifndef TVH_DECAP_TSMUX_H
+#define TVH_DECAP_TSMUX_H
 
 #include <stddef.h>
 #include <stdint.h>
 
 /*
- * The transport stream side of the stage: the tables it writes (PAT, PMT,
- * SDT, EIT) and the PES packets of the streams it makes from MP4 fragments.
- * Sections are built into a buffer of TS_SECTION_MAX bytes, with their CRC.
+ * The transport stream side of a stage that makes one: the tables it writes
+ * (PAT, PMT, SDT, EIT) and the PES packets of its streams. Sections are built
+ * into a buffer of TS_SECTION_MAX bytes, with their CRC.
  */
 
 #define TS_SECTION_MAX 4096
@@ -69,9 +69,10 @@ typedef struct ts_pes {
   uint16_t pid;
   uint8_t  stream_id;     /* 0xe0 video, 0xc0 audio */
   uint8_t  cc;
+  int      discontinuity; /* the time base is another from the next unit on: it says so, once */
 } ts_pes_t;
 
 void ts_pes_out ( ts_pes_t *p, const uint8_t *au, size_t n, uint64_t pts, uint64_t dts,
                   int with_pcr, uint64_t pcr, int random_access, ts_out_t out, void *opaque );
 
-#endif /* NIP_TSMUX_H */
+#endif /* TVH_DECAP_TSMUX_H */

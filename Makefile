@@ -51,6 +51,7 @@ $(BUILD)/plugins/ext.so: $(BUILD)/prefix.stamp
 
 # DVB-NIP: files sent with FLUTE, some of them packed with zlib
 PLUGINS    += nip
+$(BUILD)/plugins/nip.so: PLUGIN_SRC  := src/tsmux.c
 $(BUILD)/plugins/nip.so: PLUGIN_LIBS := -lz -pthread
 
 # the pid-ts stage of t2mi descrambles a BISS PID with libdvbcsa (the key
@@ -70,6 +71,15 @@ DVBDAB_LIBS := $(shell PKG_CONFIG_PATH=$(DVBDAB)/lib/pkgconfig:$$PKG_CONFIG_PATH
                  --define-variable=prefix=$(DVBDAB) --libs dvbdab) -lm
 $(BUILD)/plugins/dab.so: PLUGIN_FLAGS := -I$(DVBDAB)/include
 $(BUILD)/plugins/dab.so: PLUGIN_LIBS  := $(DVBDAB_LIBS)
+endif
+
+# rtp-av: H.264 and Opus in RTP; the Opus decoder and the AAC encoder of
+# libavcodec (AV_LIBS: how to link it, AV_CFLAGS: its headers)
+ifneq ($(AV_LIBS),)
+PLUGINS    += rtp-av
+$(BUILD)/plugins/rtp-av.so: PLUGIN_FLAGS := $(AV_CFLAGS)
+$(BUILD)/plugins/rtp-av.so: PLUGIN_SRC   := src/rtp.c src/tsmux.c
+$(BUILD)/plugins/rtp-av.so: PLUGIN_LIBS  := $(AV_LIBS) -lm
 endif
 
 plugins: $(PLUGINS:%=$(BUILD)/plugins/%.so)
@@ -109,15 +119,21 @@ $(BUILD)/gs-plain: test/gs-plain.c $(BUILD)/libtvhdecap.a
 
 # the parsers by themselves, with input made for a case (their headers are
 # those of the library inside)
-UNITS := gse-bounds mpe-pointer gs-loss gse-gap gs-order gs-kind bbf-crc gse-fsum addr-options ip-kind
+UNITS := gse-bounds mpe-pointer gs-loss gse-gap gs-order gs-kind bbf-crc gse-fsum addr-options ip-kind rtp-numbers
 $(UNITS:%=$(BUILD)/%): $(BUILD)/%: test/%.c $(BUILD)/libtvhdecap.a $(wildcard src/*.h)
 	$(CC) $(OPT) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc -o $@ $< $(BUILD)/libtvhdecap.a
 
-check: all refs $(BUILD)/iq-source $(BUILD)/gs-plain $(UNITS:%=$(BUILD)/%)
+# the TS of rtp-av, with a stand-in for its codecs: also where libavcodec is missing
+$(BUILD)/rtp-av: test/rtp-av.c $(wildcard plugins/rtp-av/*.[ch]) $(BUILD)/libtvhdecap.a
+	$(CC) $(OPT) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc -Iplugins/rtp-av -o $@ $< \
+		plugins/rtp-av/rtp_av.c plugins/rtp-av/rav_clock.c $(BUILD)/libtvhdecap.a -lm
+
+check: all refs $(BUILD)/iq-source $(BUILD)/gs-plain $(BUILD)/rtp-av $(UNITS:%=$(BUILD)/%)
 	test/run.sh $(BUILD) $(CASES)
 	test/plugins.sh $(BUILD)
 	$(BUILD)/iq-source
 	$(BUILD)/gs-plain
+	$(BUILD)/rtp-av
 	for t in $(UNITS); do $(BUILD)/$$t || exit 1; done
 
 # The library, its two headers, a pkg-config file, the plugins and decap-run
