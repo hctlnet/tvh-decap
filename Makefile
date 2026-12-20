@@ -1,6 +1,6 @@
 # tvh-decap: the stages as a static library, plugins as shared libraries, and
 # decap-run to run them over captures. The library needs nothing but libc.
-VERSION := 0.7.1
+VERSION := 0.8.0
 CC      ?= cc
 OPT     ?= -O2 -g
 # position independent: the library goes into executables built as PIE
