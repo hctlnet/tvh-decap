@@ -433,6 +433,12 @@ $NIP $T/nip.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2.ts 2> $T/nip2.err
 ok "nip: MP4 fragments become PES: every sample an access unit, video and audio by their times" "$(python3 test/tsinfo.py $T/nip2.ts pes)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
 ok "nip: ... in a TS of its own, with PAT and PMT twice a second" "$(python3 test/tsinfo.py $T/nip2.ts pids)" "0x0:4 0x11:2 0x100:50 0x101:94 0x1000:4"
 ok "nip: a service the list has another manifest for is called by the note of the service information, and has no guide" "$(python3 test/tsinfo.py $T/nip2.ts sdt)" "tsid 5002 onid 0xff01 sid 1 provider '' name 'Second one'"
+python3 test/mknip.py $T/nip-usd.ts 600 usd
+$NIP $T/nip-usd.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2u.ts 2> $T/nip2u.err
+$NIP $T/nip-usd.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1u.ts 2> $T/nip1u.err
+ok "nip: ... or by the name in its service description of 3GPP, the English one, when nothing is noted on it; the service list goes before that" "$(python3 test/tsinfo.py $T/nip2u.ts sdt) / $(python3 test/tsinfo.py $T/nip1u.ts sdt | grep -o "name .*")" "tsid 5002 onid 0xff01 sid 1 provider '' name 'Two & more' / name 'One'"
+$NIP --info "name=By hand" $T/nip.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1n.ts 2> /dev/null
+ok "nip: what the host calls the service goes before every name of the stream, the provider stays" "$(python3 test/tsinfo.py $T/nip1n.ts sdt | grep -o "provider .*")" "provider 'Test & Co' name 'By hand'"
 python3 test/mknip.py $T/nip-subdir.ts 600 subdir
 $NIP $T/nip-subdir.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2s.ts 2> $T/nip2s.err
 ok "nip: segments in a directory of their own beside the media playlist are taken as well" "$(python3 test/tsinfo.py $T/nip2s.ts pes)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"

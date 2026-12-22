@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #define NIP_SESSIONS     64               /* media sessions of a stream */
@@ -70,7 +71,7 @@
 
 /* what a file is taken for (the tag of flute_file_t) */
 enum { NIP_F_PLAYLIST = 1, NIP_F_LIST, NIP_F_SEGMENT, NIP_F_INIT, NIP_F_INIT2, NIP_F_LOGO,
-       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF };
+       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF, NIP_F_USD };
 
 /* a service of the service list */
 typedef struct nip_service {
@@ -83,9 +84,10 @@ typedef struct nip_service {
   uint32_t list;                /* the list it is of (a sum of its address) */
 } nip_service_t;
 
-/* what the service information file of the stream says beside the address
- * of a manifest: the operator's note on it (a comment), which is the only
- * name of a service the service list does not have */
+/* what a file of the stream other than the service list calls the
+ * presentation of a manifest: the operator's note on it in the service
+ * information file (a comment), or the name in the service description of
+ * 3GPP - the only names of a service the service list does not have */
 typedef struct nip_note {
   char url[HLS_URL];
   char text[96];
@@ -210,6 +212,8 @@ struct nip {
   nip_note_t    *notes;
   int            nnotes;
   int            have_sif;
+  nip_note_t    *descs;         /* of the service descriptions */
+  int            ndescs;
 
   nip_session_t  sessions[NIP_SESSIONS];
   int            nsessions;
@@ -259,6 +263,7 @@ struct nip {
   uint16_t       tsid;
   uint16_t       sid;
   char           name[128];
+  char           given[128];    /* what the host calls it, "" nothing */
   char           provider[64];
   char           logo_url[HLS_URL];
   uint8_t       *logo;          /* as it came, kept until the host has it */
@@ -464,6 +469,9 @@ nip_note_of ( const nip_t *n, const char *manifest )
   for (i = 0; i < n->nnotes; i++)
     if (nip_same(n->notes[i].url, manifest))
       return n->notes[i].text;
+  for (i = 0; i < n->ndescs; i++)
+    if (nip_same(n->descs[i].url, manifest))
+      return n->descs[i].text;
   return NULL;
 }
 
@@ -505,6 +513,117 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
       continue;
     nip_copyn(nt->text, sizeof(nt->text), p, (size_t)(e - p));
     n->nnotes++;
+  }
+}
+
+/* the first place of what (l bytes) from p on, end when there is none */
+static const char *
+nip_find ( const char *p, const char *end, const char *what, size_t l )
+{
+  for (; (size_t)(end - p) >= l && (p = memchr(p, *what, (size_t)(end - p) - l + 1)) != NULL; p++)
+    if (!memcmp(p, what, l))
+      return p;
+  return end;
+}
+
+/* ... of a word in the header of a message, in upper or lower case */
+static const char *
+nip_find_word ( const char *p, const char *end, const char *what )
+{
+  const size_t l = strlen(what);
+
+  for (; (size_t)(end - p) >= l; p++)
+    if (!strncasecmp(p, what, l))
+      return p;
+  return end;
+}
+
+/* the header of a message or of a part of one ends with an empty line: where
+ * it ends, and what follows in *body; end for both when there is none */
+static const char *
+nip_header_end ( const char *p, const char *end, const char **body )
+{
+  for (; (p = memchr(p, '\n', (size_t)(end - p))) != NULL; p++) {
+    if (end - p >= 2 && p[1] == '\n') {
+      *body = p + 2;
+      return p + 1;
+    }
+    if (end - p >= 3 && p[1] == '\r' && p[2] == '\n') {
+      *body = p + 3;
+      return p + 1;
+    }
+  }
+  *body = end;
+  return end;
+}
+
+/* a service description (3GPP TS 26.346, 5.2.2): the services it describes,
+ * each with a name and the address of its manifest */
+static void
+nip_description ( nip_t *n, xml_span_t doc )
+{
+  xml_span_t tag;
+  xml_span_t body;
+  xml_span_t in;
+  xml_span_t t2;
+  xml_span_t b2;
+  nip_note_t *nt;
+  char lang[16];
+  char v[sizeof(nt->text)];
+
+  while (n->ndescs < NIP_NOTES && xml_next(&doc, "userServiceDescription", &tag, &body)) {
+    nt = &n->descs[n->ndescs];
+    nt->text[0] = nt->url[0] = '\0';
+    for (in = body; xml_next(&in, "name", &t2, &b2); ) {
+      xml_text(b2, v, sizeof(v));
+      if (!xml_attr(t2, "lang", lang, sizeof(lang)))
+        lang[0] = '\0';
+      if (v[0] && (nt->text[0] == '\0' || !strcmp(lang, "en")))
+        nip_copy(nt->text, sizeof(nt->text), v);
+    }
+    in = body;
+    if (nt->text[0] && xml_next(&in, "appService", &t2, &b2) &&
+        xml_attr(t2, "appServiceDescriptionURI", nt->url, sizeof(nt->url)) &&
+        (nip_ext(nt->url, ".m3u8") || nip_ext(nt->url, ".mpd")))
+      n->ndescs++;
+  }
+}
+
+/* the service announcement of 3GPP (TS 26.346, 11): one file of many parts
+ * (RFC 2387) - the descriptions of the services among the playlists and the
+ * initialisation segments of all of them */
+static void
+nip_descriptions ( nip_t *n, const char *txt, size_t len )
+{
+  static const char param[] = "boundary=";
+  const char *end = txt + len;
+  const char *body;
+  const char *head = nip_header_end(txt, end, &body);
+  const char *p = nip_find_word(txt, head, param);
+  const char *q;
+  const char *next;
+  char sep[80] = "\n--";       /* (a boundary has 70 bytes at most) */
+  char stop;
+
+  if (p == head || (n->descs == NULL && (n->descs = calloc(NIP_NOTES, sizeof(*n->descs))) == NULL))
+    return;
+  p += sizeof(param) - 1;
+  stop = p < head && *p == '"' ? *p++ : ';';
+  for (q = p; q < head && *q != stop && *q != '\r' && *q != '\n'; q++)
+    ;
+  if (q == p || (size_t)(q - p) >= sizeof(sep) - 3)
+    return;
+  nip_copyn(sep + 3, sizeof(sep) - 3, p, (size_t)(q - p));
+  n->ndescs = 0;
+  /* (the first one may follow the empty line right away) */
+  for (p = nip_find(body - 1, end, sep, strlen(sep)); p < end; p = next) {
+    p += strlen(sep);
+    if (end - p >= 2 && p[0] == '-' && p[1] == '-')
+      break;
+    next = nip_find(p, end, sep, strlen(sep));
+    head = nip_header_end(p, next, &body);
+    if (nip_find_word(p, head, "application/mbms-user-service-description+xml") < head)
+      nip_description(n, (xml_span_t){ body, next });
   }
 }
 
@@ -643,8 +762,8 @@ nip_nif ( nip_t *n, const char *txt, size_t len )
  * The probe: the services of the stream
  * *************************************************************************/
 
-/* a name for a service the list does not have: the directory of its
- * manifest */
+/* a name for a service that nothing in the stream names: the directory of
+ * its manifest */
 static void
 nip_path_label ( const char *url, char *buf, size_t len )
 {
@@ -666,8 +785,8 @@ nip_path_label ( const char *url, char *buf, size_t len )
 }
 
 /* the name of a presentation: of a service list by the address of its
- * manifest, else what the service information notes on that address, else
- * the directory of the manifest */
+ * manifest, else what the service information or a service description says
+ * of that address, else the directory of the manifest */
 static void
 nip_label ( const nip_t *n, const char *manifest, char *label, size_t len )
 {
@@ -954,9 +1073,9 @@ nip_guide_list ( nip_t *n, const char *txt, size_t len )
   flute_ask_again(n->flute);
 }
 
-/* the service is named: from the list when it has the manifest, else by
- * what the service information notes on it, else by the directory of the
- * manifest */
+/* the service is named: as the host calls it, else from the list when it
+ * has the manifest, else by what the service information or a service
+ * description says of it, else by the directory of the manifest */
 static void
 nip_names ( nip_t *n )
 {
@@ -976,13 +1095,14 @@ nip_names ( nip_t *n )
       nip_guide_again(n);
     }
   } else if (n->pres_url[0] != '\0') {
-    /* (not in a list: what the service information notes on its manifest,
-     * else the directory of the manifest) */
+    /* (not in a list) */
     if (nip_note_of(n, n->pres_url) != NULL)
       nip_copy(n->name, sizeof(n->name), nip_note_of(n, n->pres_url));
     else
       nip_path_label(n->pres_url, n->name, sizeof(n->name));
   }
+  if (n->given[0] != '\0')
+    nip_copy(n->name, sizeof(n->name), n->given);
 }
 
 /* what names the service and its programmes goes out before each of its
@@ -2008,6 +2128,11 @@ nip_want_kind ( void *opaque, flute_file_t *f )
     f->tag = (void *)(intptr_t)NIP_F_SIF;
     return 1;
   }
+  /* the service descriptions of 3GPP, all in one file */
+  if (!strncmp(f->type, "multipart/related", 17) && f->length <= NIP_PLAYLIST) {
+    f->tag = (void *)(intptr_t)NIP_F_USD;
+    return 1;
+  }
   /* a probe: the network information, for the carriers of the network */
   if (n->port == 0 && n->ops.carrier != NULL && !strncmp(f->type, "application/xml+dvb-nip-nif", 27) &&
       f->length <= NIP_PLAYLIST) {
@@ -2622,6 +2747,11 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
     if (n->port != 0)
       nip_names(n);
     break;
+  case NIP_F_USD:
+    nip_descriptions(n, (const char *)data, len);
+    if (n->port != 0)
+      nip_names(n);
+    break;
   case NIP_F_NIF:
     nip_nif(n, (const char *)data, len);
     break;
@@ -2748,6 +2878,7 @@ nip_destroy ( nip_t *n )
   nip_eit_clear(&n->eit);
   free(n->logo);
   free(n->notes);
+  free(n->descs);
   free(n->alt);
   for (i = 0; i < n->nmasters; i++) {
     free(n->masters[i].dash);
@@ -2765,6 +2896,12 @@ void
 nip_set_dash ( nip_t *n, int dash )
 {
   n->prefer_dash = dash != 0;
+}
+
+void
+nip_set_name ( nip_t *n, const char *name )
+{
+  nip_copy(n->given, sizeof(n->given), name);
 }
 
 void

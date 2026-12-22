@@ -172,6 +172,7 @@ nip_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
   uint16_t port;
   char where[64];
   char format[16];
+  char name[128];
 
   /* the group and port, before the options ("format=dash") */
   snprintf(where, sizeof(where), "%.*s", (int)strcspn(address, ";"), address);
@@ -190,6 +191,8 @@ nip_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
     return NULL;
   }
   nip_set_dash(s->nip, decap_addr_text(address, "format", format, sizeof(format)) && !strcmp(format, "dash"));
+  if (DECAP_HOST_HAS(h, info) && h->info(h->ctx, "name", name, sizeof(name)))
+    nip_set_name(s->nip, name);
   return s;
 }
 

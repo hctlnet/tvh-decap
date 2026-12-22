@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [dash | dash-both] [dash-time | dash-restart | dash-back] [reps=<n>] [cenc] [dash-first] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
+"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [usd] [dash | dash-both] [dash-time | dash-restart | dash-back] [reps=<n>] [cenc] [dash-first] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
 stream (ETSI TS 103 876), for tests: files sent with FLUTE (RFC 6726, no FEC code) to multicast groups.
 
   224.0.23.14:3937   the announcement: a DVB-I service list of three services, the service information file (with
@@ -47,6 +47,9 @@ the video, whose segments come; "cenc" encrypts the video of the MPD (it says so
 of the audio, segment templates with $RepresentationID$ and $Number$: "v/v-1.m4s", "v/vinit.mp4") and the
 segments, no playlist; the service list names the MPD for Two. "dash-both" sends Two as both, HLS and DASH, the
 same segments (as SES does it on 19.2E).
+
+"usd" takes the note on the manifest of Two out of the service information and sends the service descriptions of 3GPP
+to 225.0.0.2:5006, which have a name for it (in two languages), and another name for One.
 
 "split" is another stream, as another sender makes it:
 
@@ -384,8 +387,31 @@ service_list = ('<?xml version="1.0" encoding="UTF-8"?><ServiceList xmlns="urn:d
 sif = ('<?xml version="1.0" encoding="UTF-8"?><ServiceInformationFile xmlns="urn:dvb:metadata:nativeip:2023">'
        '<BroadcastMediaStream><NIPNetworkID>1</NIPNetworkID><BroadcastMedia>'
        '<URI>http://dvb.gw/a/index.m3u8</URI>\n<!-- First -->\n'
-       '<URI>http://dvb.gw/b/index.m3u8</URI>\n<!-- Second one -->\n'
+       '<URI>http://dvb.gw/b/index.m3u8</URI>\n' + ("" if "usd" in sys.argv[3:] else '<!-- Second one -->\n') +
        '<URI>http://dvb.gw/lists/test.xml</URI></BroadcastMedia></BroadcastMediaStream></ServiceInformationFile>').encode()
+# the service descriptions of 3GPP (TS 26.346), all in one file of many parts, as Eutelsat sends them on 7W: one of One,
+# which the service list names otherwise, one of Two, and an initialisation segment that is no text between them
+def described(names, manifest):
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<ns3:bundleDescription xmlns="urn:3GPP:metadata:2008:MBMS:userServiceDescription" '
+            'xmlns:ns2="urn:3GPP:metadata:2013:MBMS:userServiceDescription" xmlns:ns3="urn:3GPP:metadata:2005:MBMS:userServiceDescription">'
+            '<ns3:userServiceDescription serviceId="urn:test:1">' +
+            "".join('<ns3:name lang="%s">%s</ns3:name>' % n for n in names) +
+            '<ns2:appService appServiceDescriptionURI="%s" mimeType="application/vnd.apple.mpegurl"/>'
+            '</ns3:userServiceDescription></ns3:bundleDescription>' % manifest).encode()
+
+
+def parts(files, mark="----=_Part_1"):
+    d = ('MIME-Version: 1.0\r\nContent-Type: multipart/related;boundary="%s";type="application/mbms-envelope+xml"\r\n\r\n' % mark).encode()
+    for typ, data in files:
+        d += b"--" + mark.encode() + b"\r\nContent-Type: " + typ.encode() + b"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n" + data + b"\r\n"
+    return d + b"--" + mark.encode() + b"--\r\n"
+
+
+USD = "application/mbms-user-service-description+xml"
+usd = parts([("application/mbms-envelope+xml", b"<metadataEnvelope/>"),
+             (USD, described([("en", "One of 3GPP")], "http://dvb.gw/a/index.m3u8")),
+             ("video/mp4", b"\0\0\0\x18ftyp<userServiceDescription>\n\n\xff\x00<name>"),
+             (USD, described([("fr", "Deux &amp; plus"), ("en", "Two &amp; more")], "http://dvb.gw/b/index.m3u8"))])
 # the network information: two NIP streams of the network (MPE in a service of a TS, GSE in an input stream with a
 # scrambling sequence index), one of another network (west)
 nif = ('<?xml version="1.0" encoding="UTF-8"?><NetworkInformationFile xmlns="urn:dvb:metadata:nativeip:2024">'
@@ -455,6 +481,8 @@ ann.send([("http://dvb.gw/lists/test.xml", "application/vnd.dvb.dvbisl+xml", ser
           ("urn:dvb:metadata:nativeip:ContentGuide", "application/xml+dvb-nip-cgm", guide_list)] +
          ([("urn:dvb:metadata:nativeip:NetworkInformationFile", "application/xml+dvb-nip-nif", nif)]
           if "nif" in sys.argv[3:] else []))
+if "usd" in sys.argv[3:]:
+    Session("225.0.0.2", 5006).send([("container.bin", "multipart/related", usd)])
 lg = Session("225.0.0.2", 5004)
 gd = Session("225.0.0.2", 5005, symbol=64)
 gd_toi = gd.table([("http://dvb.gw/guide/tva.xml", "application/gzip+dvb-i-rm", guide)])[0]
