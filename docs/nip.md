@@ -50,8 +50,13 @@ The SDT the stage writes has the name and the provider of the entry of the
 service list whose manifest is the one of the session. A service the list
 has no such entry for is named by the comment that follows the address of
 its manifest in the service information file of the stream, where the
-operator wrote one, else by the directory of its manifest. Nothing is
-matched by the likeness of names.
+operator wrote one, else by its service description of 3GPP (TS 26.346: a
+`multipart/related` file with a name for each manifest, the English one of
+several), else by the directory of its manifest. Nothing is matched by the
+likeness of names.
+
+A name the host gives the stream (`info()`, "name") goes before all of
+these; provider, logo and guide are still those of the service list.
 
 ## Guide
 

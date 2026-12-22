@@ -60,6 +60,9 @@ void nip_destroy ( nip_t *n );
  * (not HLS, which is taken else) */
 void nip_set_dash ( nip_t *n, int dash );
 
+/* run: what the host calls the service - before every name of the stream */
+void nip_set_name ( nip_t *n, const char *name );
+
 /* an IPv4 datagram of the stream */
 void nip_datagram ( nip_t *n, const uint8_t *d, size_t len );
 
