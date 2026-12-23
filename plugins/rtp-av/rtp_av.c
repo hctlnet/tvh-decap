@@ -805,7 +805,9 @@ rav_psi ( rav_t *rv )
   size_t n;
   int c = 0;
   int i;
-  const int64_t now = rv->last_pcr;
+  /* by the times of the stream with the PCR, not by the PCR: that one stands
+   * still while it is held back for a late stream */
+  const int64_t now = rv->pcr_dts;
 
   /* (also when the time went back) */
   if (rv->have_psi && !rv->pmt_due && now >= rv->last_psi && now - rv->last_psi < RAV_PSI_EVERY)

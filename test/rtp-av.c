@@ -151,6 +151,9 @@ static unsigned pats, flags;
 static unsigned behind;         /* PES packets whose DTS was before the PCR */
 static int64_t ahead;           /* how far the PCR was before the last PES packet of its stream ... */
 static int64_t eased;           /* ... and the most this shrank from one packet to the next */
+static int64_t pcr_es_dts;      /* the latest DTS of the stream with the PCR ... */
+static int64_t pat_es_at;       /* ... what it was at the last PAT ... */
+static int64_t pat_far;         /* ... and the most it went on from one PAT to the next */
 static double worst;            /* s: how far picture and first sound were apart */
 
 static void
@@ -197,6 +200,9 @@ ts_in ( void *opaque, const uint8_t *t, size_t len )
   if (pid == 0) {
     hold("the tables ten times a second", pats == 0 || pcr - pat_at < 90000 / 5 || pcr - pat_at > 90000 / 2);
     pat_at = pcr;
+    if (pat_es_at != 0 && pcr_es_dts - pat_es_at > pat_far)
+      pat_far = pcr_es_dts - pat_es_at;
+    pat_es_at = pcr_es_dts;
     pats++;
   } else if (pid == 0x100) {
     pmt_pcr_pid = ((t[o + 9] & 0x1f) << 8) | t[o + 10];
@@ -217,6 +223,7 @@ ts_in ( void *opaque, const uint8_t *t, size_t len )
       if (ahead - (dts - pcr) > eased)
         eased = ahead - (dts - pcr);
       ahead = dts - pcr;
+      pcr_es_dts = dts;
     }
     es[k].any = 1;
     es[k].dts = dts;
@@ -394,6 +401,7 @@ begin ( int sounds, int video )
   pcr_any = gap_ok = pmt_pcr_pid = pmt_audio = pmt_video = 0;
   pats = flags = behind = anews = 0;
   ahead = eased = 0;
+  pcr_es_dts = pat_es_at = pat_far = 0;
   broken = NULL;
   worst = 0;
   tick = 0;
@@ -696,6 +704,21 @@ main ( int argc, char **argv )
   ok("someone takes the second", coded - n == 1000, "%.0f packets", (double)(coded - n));
   rav_out_pids(rv, NULL, -1);
   check("all of them again", 10, step);
+
+  /* The pictures come later and later: the PCR is moved back for them and
+   * stands still meanwhile. The tables keep coming. */
+  begin(1, 1);
+  run(20, 1);
+  pat_far = 0;
+  for (i = 0; i < 100; i++) {
+    v.late += 0.01;
+    run(0.02, 1);
+  }
+  run(5, 1);
+  if (broken)
+    printf("      (%s, at %.2f s)\n", broken, broken_at);
+  ok("pictures later and later: the tables keep coming while the PCR is moved back",
+     broken == NULL && pat_far < 90000 * 3 / 20, "%.2f s without them", pat_far / 90000.0);
 
   /* The pictures arrive a second after the sound that was taken with them.
    * Once the TS has settled, none of them may be behind the PCR. */
