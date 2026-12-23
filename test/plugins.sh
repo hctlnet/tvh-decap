@@ -429,6 +429,9 @@ ok "nip: the logo of the service goes to the host as it was sent" "$(ls $T/nipsi
 import sys
 d = open('$T/nipside/logo-3-0x0.png', 'rb').read(); print(len(d), d[:4] == b'\x89PNG')")" "logo-3-0x0.png 95 True"
 ok "stats: nip counts the datagrams of the stream and the packets, nothing lost" "$(told nip $T/nip1.err)" "413 in, 330 out, 0 lost, 0 errors, 0 resyncs"
+python3 test/mknip.py $T/nip-lf.ts 600 low-first
+$NIP $T/nip-lf.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1l.ts 2> $T/nip1l.err
+ok "nip: of several variants the one of the highest rate is taken, also when the playlist of a lower one came first" "$(python3 test/tsinfo.py $T/nip1l.ts marks) / $(grep -o "HLS variant [0-9x]* [0-9.]* Mbit/s" $T/nip1l.err | tr '\n' '|')" "2:40 3:40 4:40 5:40 6:40 7:40 8:40 / HLS variant 320x180 0.5 Mbit/s|HLS variant 1280x720 2.0 Mbit/s|"
 $NIP $T/nip.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2.ts 2> $T/nip2.err
 ok "nip: MP4 fragments become PES: every sample an access unit, video and audio by their times" "$(python3 test/tsinfo.py $T/nip2.ts pes)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
 ok "nip: ... in a TS of its own, with PAT and PMT twice a second" "$(python3 test/tsinfo.py $T/nip2.ts pids)" "0x0:4 0x11:2 0x100:50 0x101:94 0x1000:4"

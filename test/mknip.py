@@ -562,6 +562,9 @@ for n in range(1, 10):
     if n < 9:
         files.append(("http://dvb.gw/a/v/seg%d.ts" % n, TS, ts_segment(n)))
         files.append(("http://dvb.gw/a/low/seg%d.ts" % (n + C), TS, ts_segment(n, 5)))
+    # (a sender whose media playlist of the lower variant comes before that of the higher one)
+    if "low-first" in sys.argv[3:]:
+        files[1], files[2] = files[2], files[1]
     # (a sender whose numbers jump far ahead from the sixth segment on: a playlist lists one side of that only)
     if "jump" in sys.argv[3:] and n >= 6:
         J = 1 << 40

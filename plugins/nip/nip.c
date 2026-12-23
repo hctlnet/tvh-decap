@@ -52,6 +52,8 @@
 #define NIP_GUIDES       4                /* documents of a content guide */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
+#define NIP_RETAKES      8                /* times a variant of a higher rate takes the place of the one
+                                           * taken, before the service starts */
 #define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
@@ -244,6 +246,7 @@ struct nip {
   nip_track_t    trk[2];        /* the variant (video, or all of a TS), its audio rendition */
   uint64_t       next_seq;      /* the segment that goes out next */
   int            started;
+  int            retaken;       /* times another variant took the place of the one taken */
   nip_pending_t  pending[NIP_PENDING];
   int            npending;
   /* segments of a TS: the other variants (by falling rate), which one the
@@ -2346,14 +2349,17 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
 /* what the service plays: the presentation whose master playlist names a
  * media playlist of its session as a variant - the master may come in
  * another session -, of its variants there the one of the highest rate. The
- * variant taken stays (the rates of a master change with every edition) -
- * but of a presentation that comes as HLS and as DASH, the kind asked for
- * takes the place of the other one as long as nothing went out yet: which
- * one was seen first is by chance */
+ * variant taken stays once something of it went out (the rates of a master
+ * change with every edition). Until then one of a higher rate that is seen
+ * takes its place, and of a presentation that comes as HLS and as DASH the
+ * kind asked for takes the place of the other one: which one was seen
+ * first is by chance */
 static void
 nip_choose ( nip_t *n )
 {
   nip_master_t *m;
+  const hls_variant_t *cur = NULL;
+  int other = 0;
   int best = -1;
   int bv = -1;
   int v;
@@ -2365,7 +2371,15 @@ nip_choose ( nip_t *n )
     if (n->started || n->master < 0)
       return;
     m = &n->masters[n->master];
-    if ((m->dash != NULL) == n->prefer_dash || !nip_twin(n, m, n->me))
+    /* (the kind not asked for: left for its twin, whatever the rates) */
+    other = (m->dash != NULL) != n->prefer_dash && nip_twin(n, m, n->me);
+    for (v = 0; !other && v < m->master.nvariants; v++)
+      if (nip_same(m->master.variant[v].url, n->trk[0].url))
+        cur = &m->master.variant[v];
+    /* (what it has is not a variant of its master any more, or it was taken
+     * anew often enough: rates that go up and down must not keep it from
+     * starting) */
+    if (!other && (cur == NULL || n->retaken >= NIP_RETAKES))
       return;
   }
   for (i = 0; i < n->nmasters; i++) {
@@ -2380,8 +2394,14 @@ nip_choose ( nip_t *n )
       bv = v;
     }
   }
-  if (best >= 0)
-    nip_take(n, &n->masters[best], bv);
+  if (best < 0)
+    return;
+  if (cur != NULL) {
+    if (n->masters[best].master.variant[bv].bandwidth <= cur->bandwidth)
+      return;
+    n->retaken++;
+  }
+  nip_take(n, &n->masters[best], bv);
 }
 
 /* the presentation began anew: it begins again with the first segment that

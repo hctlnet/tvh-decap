@@ -14,7 +14,8 @@ segments come in, and its address is the group and port of that session:
 Segments of a TS go out as they are, by their numbers. MP4 fragments (video
 and audio in segments of their own; H.264, HEVC, AAC) become PES with the
 times of the fragments, in a TS with a PAT and a PMT of its own. Of several
-variants the one with the highest rate is taken, and kept.
+variants the one with the highest rate is taken: of those that have come by
+the time the first segment goes out. From then on it is kept.
 
 A segment goes out when it arrived complete and its playlist lists it. A
 service whose segments are encrypted (`EXT-X-KEY`) is found and reported,
