@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [usd] [dash | dash-both] [dash-time | dash-restart | dash-back] [reps=<n>] [cenc] [dash-first] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
+"""mknip.py <out.ts> <pid> [lose] [lose-both] [late] [stall] [restart [reuse [prompt]]] [renumber] [count] [subdir] [same-audio] [same-segments] [jump] [empty-run] [usd [usd-two]] [dash | dash-both] [dash-time | dash-restart | dash-back | dash-long | dash-late] [reps=<n>] [cenc] [dash-first] [nif] [logo=<file>] [split [no-length] [room] [oversize]] - a TS with MPE sections on <pid> that carry a small DVB-NIP
 stream (ETSI TS 103 876), for tests: files sent with FLUTE (RFC 6726, no FEC code) to multicast groups.
 
   224.0.23.14:3937   the announcement: a DVB-I service list of three services, the service information file (with
@@ -42,6 +42,10 @@ audio; "dash-restart" begins their numbers from 1 again before the sixth of eigh
 and then goes on from 51 - numbers it never used. "reps=<n>" (with "dash-both") has the MPD name n representations of
 the video, whose segments come; "cenc" encrypts the video of the MPD (it says so; the bytes are the same);
 "dash-first" sends the MPD of Two, then its segments, then the playlists of HLS.
+"dash-long" (with "dash") sends 70 segments of Two before everything else, and the eight segments that follow are
+numbered from 71; from then on every table of Two lists all video segments sent so far again, ahead of its own files:
+more segments than a receiver keeps in its list. "dash-late" (with "dash") sends nothing of the fourth to seventh
+segment when they are due; they come together with the eighth, in a table that lists the eighth first.
 
 "dash" sends Two as MPEG-DASH instead: its MPD (http://dvb.gw/b/manifest.mpd, a representation "v" of the video and "a"
 of the audio, segment templates with $RepresentationID$ and $Number$: "v/v-1.m4s", "v/vinit.mp4") and the
@@ -49,7 +53,8 @@ segments, no playlist; the service list names the MPD for Two. "dash-both" sends
 same segments (as SES does it on 19.2E).
 
 "usd" takes the note on the manifest of Two out of the service information and sends the service descriptions of 3GPP
-to 225.0.0.2:5006, which have a name for it (in two languages), and another name for One.
+to 225.0.0.2:5006, which have a name for it (in two languages), and another name for One. "usd-two" (with "usd") sends
+a second file of that kind behind it, which describes a service that is not in the stream.
 
 "split" is another stream, as another sender makes it:
 
@@ -144,6 +149,7 @@ class Session:
         self.group, self.port, self.tsi, self.symbol = group, port, port & 0xffff, symbol
         self.split, self.block = split, block
         self.toi, self.inst = 100, 0
+        self.listed = {}        # the File element of each file a table listed, by its location
 
     def lct(self, toi, ext, sbn, esi, data):
         if self.split:
@@ -152,27 +158,33 @@ class Session:
             head = struct.pack(">BBBBIHH", 0x10, 0x10, (12 + len(ext)) // 4, 0, 0, self.tsi, toi)
         datagram(self.group, self.port, head + ext + struct.pack(">HH", sbn, esi) + data)
 
-    def table(self, files, no_length=()):
+    def table(self, files, no_length=(), again=(), order=None):
         """files: (location, type, data), or (location, type, data, sent) when the bytes sent are the data
         with a gzip content encoding - such a file in no_length (its location) without a Transfer-Length;
-        returns their TOIs"""
+        again: locations of files of earlier tables that this table lists once more, ahead of its own;
+        order: the order in which the table lists the files (their indices; the TOIs are assigned in the
+        order of files); returns their TOIs"""
         x = '<?xml version="1.0" encoding="UTF-8"?><FDT-Instance Expires="4000000000" xmlns="urn:IETF:metadata:2005:FLUTE:FDT">'
+        x += "".join(self.listed[loc] for loc in again)
         tois = []
+        listed = []
         for f in files:
             loc, typ, data, sent = f[0], f[1], f[2], f[-1]
             self.toi += 1
             tois.append(self.toi)
-            x += '<File Content-Length="%d" Content-Location="%s" Content-MD5="%s" Content-Type="%s" TOI="%d"' % (
+            e = '<File Content-Length="%d" Content-Location="%s" Content-MD5="%s" Content-Type="%s" TOI="%d"' % (
                 len(data), loc, base64.b64encode(hashlib.md5(sent).digest()).decode(), typ, self.toi)
             if len(f) > 3:
-                x += ' Content-Encoding="gzip"' + ('' if "no-length" in sys.argv[3:] or loc in no_length else
+                e += ' Content-Encoding="gzip"' + ('' if "no-length" in sys.argv[3:] or loc in no_length else
                                                    ' Transfer-Length="%d"' % len(sent))
             elif not self.split:
-                x += ' Transfer-Length="%d"' % len(data)
+                e += ' Transfer-Length="%d"' % len(data)
             if not self.split:
-                x += (' FEC-OTI-Encoding-Symbol-Length="%d" FEC-OTI-FEC-Encoding-ID="0" '
+                e += (' FEC-OTI-Encoding-Symbol-Length="%d" FEC-OTI-FEC-Encoding-ID="0" '
                       'FEC-OTI-Maximum-Source-Block-Length="65535"' % self.symbol)
-            x += '/>'
+            listed.append(e + '/>')
+            self.listed[loc] = e + '/>'
+        x += "".join(listed[i] for i in (order if order is not None else range(len(listed))))
         x = (x + "</FDT-Instance>").encode()
         self.inst += 1
         for i in range(0, len(x), 1024):
@@ -193,8 +205,8 @@ class Session:
                     self.lct(toi, ext, sbn, esi, data[i * self.symbol:(i + 1) * self.symbol])
                 i += 1
 
-    def send(self, files):
-        for toi, f in zip(self.table(files), files):
+    def send(self, files, **how):
+        for toi, f in zip(self.table(files, **how), files):
             self.data(toi, f[-1])
 
 
@@ -482,7 +494,11 @@ ann.send([("http://dvb.gw/lists/test.xml", "application/vnd.dvb.dvbisl+xml", ser
          ([("urn:dvb:metadata:nativeip:NetworkInformationFile", "application/xml+dvb-nip-nif", nif)]
           if "nif" in sys.argv[3:] else []))
 if "usd" in sys.argv[3:]:
-    Session("225.0.0.2", 5006).send([("container.bin", "multipart/related", usd)])
+    sa = Session("225.0.0.2", 5006)
+    sa.send([("container.bin", "multipart/related", usd)])
+    if "usd-two" in sys.argv[3:]:
+        sa.send([("elsewhere.bin", "multipart/related",
+                  parts([(USD, described([("en", "Elsewhere")], "http://dvb.gw/x/index.m3u8"))]))])
 lg = Session("225.0.0.2", 5004)
 gd = Session("225.0.0.2", 5005, symbol=64)
 gd_toi = gd.table([("http://dvb.gw/guide/tva.xml", "application/gzip+dvb-i-rm", guide)])[0]
@@ -503,6 +519,8 @@ c_master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nmed
 d_time = "dash-time" in sys.argv[3:]
 d_again = {"dash-restart": (0, 0), "dash-back": (100, 50)}.get(next((x for x in sys.argv[3:] if x in ("dash-restart", "dash-back")), ""))
 d_reps = int(next((x[5:] for x in sys.argv[3:] if x.startswith("reps=")), "1"))
+d_long = 70 if "dash-long" in sys.argv[3:] else 0
+d_late = "dash-late" in sys.argv[3:]
 TMPL = ('media="$RepresentationID$/$RepresentationID$-' + ("$Time$" if d_time else "$Number$") +
         '.m4s" initialization="$RepresentationID$/$RepresentationID$init.mp4"')
 b_mpd = ('<?xml version="1.0" encoding="UTF-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" '
@@ -520,6 +538,14 @@ if "cenc" in sys.argv[3:]:
     b_mpd = b_mpd.replace(V_REP, b'<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>' + V_REP)
 KEY = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYID=0x00000000000000000000000000000001\n'
 
+# (dash-long: the segments of Two that were sent before the others start, each with the MPD and the
+# initialisation segments as in the rounds below)
+for i in range(1, d_long + 1):
+    b.send([("http://dvb.gw/b/manifest.mpd", DASHT, b_mpd), ("http://dvb.gw/b/v/vinit.mp4", MP4, mp4_init(True)),
+            ("http://dvb.gw/b/a/ainit.mp4", MP4, mp4_init(False)),
+            ("http://dvb.gw/b/v/v-%d.m4s" % i, MP4, mp4_segment(True, i)),
+            ("http://dvb.gw/b/a/a-%d.m4s" % i, MP4, mp4_segment(False, i))])
+
 for n in range(1, 10):
     ann.send([("http://dvb.gw/lists/test.xml", "application/vnd.dvb.dvbisl+xml", service_list),
               ("urn:dvb:metadata:nativeip:ServiceInformationFile", "application/xml+dvb-nip-sif", sif),
@@ -536,6 +562,9 @@ for n in range(1, 10):
     if n < 9:
         files.append(("http://dvb.gw/a/v/seg%d.ts" % n, TS, ts_segment(n)))
         files.append(("http://dvb.gw/a/low/seg%d.ts" % (n + C), TS, ts_segment(n, 5)))
+    # (a sender whose media playlist of the lower variant comes before that of the higher one)
+    if "low-first" in sys.argv[3:]:
+        files[1], files[2] = files[2], files[1]
     # (a sender whose numbers jump far ahead from the sixth segment on: a playlist lists one side of that only)
     if "jump" in sys.argv[3:] and n >= 6:
         J = 1 << 40
@@ -590,16 +619,31 @@ for n in range(1, 10):
         vn, an = n * 25000, n * 48128
     elif d_again:
         vn = an = n + d_again[0] if n < 6 else n - 5 + d_again[1]
-    if n < (9 if d_again else 4):
-        files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % vn, MP4, mp4_segment(True, n)),
-                  ("http://dvb.gw/b/" + ad + "a-%d.m4s" % an, MP4, mp4_segment(False, n))]
+    elif d_long:
+        vn = an = n + d_long
+    order = None
+    if d_late:
+        # (the eighth table has the segments 4 to 8, the files in their order, and lists the eighth first)
+        if n == 8:
+            order = list(range(len(files))) + [len(files) + 8, len(files) + 9] + list(range(len(files), len(files) + 8))
+            for i in range(4, 9):
+                files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % i, MP4, mp4_segment(True, i)),
+                          ("http://dvb.gw/b/" + ad + "a-%d.m4s" % i, MP4, mp4_segment(False, i))]
+        elif n < 4:
+            files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % n, MP4, mp4_segment(True, n)),
+                      ("http://dvb.gw/b/" + ad + "a-%d.m4s" % n, MP4, mp4_segment(False, n))]
+    elif n < (9 if d_again or d_long else 4):
+        files += [("http://dvb.gw/b/" + vd + "v-%d.m4s" % vn, MP4, mp4_segment(True, n + d_long)),
+                  ("http://dvb.gw/b/" + ad + "a-%d.m4s" % an, MP4, mp4_segment(False, n + d_long))]
         files += [("http://dvb.gw/b/v%d/v%d-%d.m4s" % (i, i, n), MP4, mp4_segment(True, n)) for i in range(1, d_reps)]
     # (the MPD first, then the segments it leads to, the playlists of HLS behind them)
     if "dash-first" in sys.argv[3:]:
         for part in (".mpd", (".m4s", ".mp4"), ".m3u8"):
             b.send([f for f in files if f[0].endswith(part)])
     else:
-        b.send(files)
+        # (dash-long: all video segments of Two so far once more)
+        again = ["http://dvb.gw/b/v/v-%d.m4s" % i for i in range(1, n + d_long)] if d_long else ()
+        b.send(files, again=again, order=order)
     # Three: encrypted
     files = [("http://dvb.gw/c/index.m3u8", M3U, c_master),
              ("http://dvb.gw/c/media.m3u8", M3U, media(max(n - 2, 0), 2 if n > 1 else 1, "seg%d.ts", extra=KEY))]

@@ -429,6 +429,9 @@ ok "nip: the logo of the service goes to the host as it was sent" "$(ls $T/nipsi
 import sys
 d = open('$T/nipside/logo-3-0x0.png', 'rb').read(); print(len(d), d[:4] == b'\x89PNG')")" "logo-3-0x0.png 95 True"
 ok "stats: nip counts the datagrams of the stream and the packets, nothing lost" "$(told nip $T/nip1.err)" "413 in, 330 out, 0 lost, 0 errors, 0 resyncs"
+python3 test/mknip.py $T/nip-lf.ts 600 low-first
+$NIP $T/nip-lf.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1l.ts 2> $T/nip1l.err
+ok "nip: of several variants the one of the highest rate is taken, also when the playlist of a lower one came first" "$(python3 test/tsinfo.py $T/nip1l.ts marks) / $(grep -o "HLS variant [0-9x]* [0-9.]* Mbit/s" $T/nip1l.err | tr '\n' '|')" "2:40 3:40 4:40 5:40 6:40 7:40 8:40 / HLS variant 320x180 0.5 Mbit/s|HLS variant 1280x720 2.0 Mbit/s|"
 $NIP $T/nip.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2.ts 2> $T/nip2.err
 ok "nip: MP4 fragments become PES: every sample an access unit, video and audio by their times" "$(python3 test/tsinfo.py $T/nip2.ts pes)" "0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
 ok "nip: ... in a TS of its own, with PAT and PMT twice a second" "$(python3 test/tsinfo.py $T/nip2.ts pids)" "0x0:4 0x11:2 0x100:50 0x101:94 0x1000:4"
@@ -437,6 +440,9 @@ python3 test/mknip.py $T/nip-usd.ts 600 usd
 $NIP $T/nip-usd.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2u.ts 2> $T/nip2u.err
 $NIP $T/nip-usd.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1u.ts 2> $T/nip1u.err
 ok "nip: ... or by the name in its service description of 3GPP, the English one, when nothing is noted on it; the service list goes before that" "$(python3 test/tsinfo.py $T/nip2u.ts sdt) / $(python3 test/tsinfo.py $T/nip1u.ts sdt | grep -o "name .*")" "tsid 5002 onid 0xff01 sid 1 provider '' name 'Two & more' / name 'One'"
+python3 test/mknip.py $T/nip-usd2.ts 600 usd usd-two
+$NIP $T/nip-usd2.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2v.ts 2> /dev/null
+ok "nip: ... and a second file of service descriptions does not take away the names of the first" "$(python3 test/tsinfo.py $T/nip2v.ts sdt | grep -o "name .*")" "name 'Two & more'"
 $NIP --info "name=By hand" $T/nip.ts mpe pid=600 nip 225.0.0.1:5001 > $T/nip1n.ts 2> /dev/null
 ok "nip: what the host calls the service goes before every name of the stream, the provider stays" "$(python3 test/tsinfo.py $T/nip1n.ts sdt | grep -o "provider .*")" "provider 'Test & Co' name 'By hand'"
 python3 test/mknip.py $T/nip-subdir.ts 600 subdir
@@ -535,6 +541,15 @@ for w in restart back; do
   $NIP $T/nip-$w.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipw.ts 2> $T/nipw.err
   ok "nip: DASH whose numbers begin anew (dash-$w): it goes on with the second segment after that" "$(python3 test/tsinfo.py $T/nipw.ts pes | tail -1) / $(grep -c "its presentation started anew" $T/nipw.err)" "0x100: 150 units, first pts 1080000, h264; 0x101: 282 units, first pts 1080480, adts / 1"
 done
+# (78 segments, and from the 71st on every table lists all video segments so far again: more than the list of a
+# representation keeps. That is no restart, and the TS has no break)
+python3 test/mknip.py $T/nip-long.ts 600 dash dash-long
+$NIP $T/nip-long.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipw.ts 2> $T/nipw.err
+ok "nip: DASH whose tables list more segments than the list keeps: the old ones listed again are no restart" "$(python3 test/tsinfo.py $T/nipw.ts pes | tail -1) / $(grep -c "its presentation started anew" $T/nipw.err)" "0x100: 1925 units, first pts 1080000, h264; 0x101: 3619 units, first pts 1080480, adts / 0"
+# (four segments come late, in a table that lists a newer one first: no restart either, and none of them is lost)
+python3 test/mknip.py $T/nip-late.ts 600 dash dash-late
+$NIP $T/nip-late.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipw.ts 2> $T/nipw.err
+ok "nip: DASH segments that a table lists late, behind a newer one, are no restart" "$(python3 test/tsinfo.py $T/nipw.ts pes | tail -1) / $(grep -c "its presentation started anew" $T/nipw.err)" "0x100: 175 units, first pts 1080000, h264; 0x101: 329 units, first pts 1080480, adts / 0"
 # (the segments before the playlists that list them: the representations have no places of the playlists)
 python3 test/mknip.py $T/nip-reps.ts 600 dash-both reps=5 dash-first
 $NIP $T/nip-reps.ts mpe pid=600 nip 225.0.0.1:5002 > /dev/null 2> $T/nipv.err

@@ -52,6 +52,8 @@
 #define NIP_GUIDES       4                /* documents of a content guide */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
+#define NIP_RETAKES      8                /* times a variant of a higher rate takes the place of the one
+                                           * taken, before the service starts */
 #define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
@@ -91,6 +93,7 @@ typedef struct nip_service {
 typedef struct nip_note {
   char url[HLS_URL];
   char text[96];
+  uint32_t file;                /* a service description: the file it is from (a sum of its address) */
 } nip_note_t;
 
 /* a document of the content guide (the stream names them) */
@@ -124,6 +127,8 @@ typedef struct nip_session {
   int        ndash;             /* ... how many of them are of DASH */
 } nip_session_t;
 
+#define NIP_REP_PAST (2 * HLS_SEGMENTS)
+
 /* the segments of a representation of DASH that the file tables told, with
  * the file each one is */
 typedef struct nip_rep {
@@ -133,6 +138,15 @@ typedef struct nip_rep {
     uint64_t length;            /* 0 the table did not say it */
     char     md5[32];           /* "" likewise */
   }           file[HLS_SEGMENTS];
+  /* The segments older than the list that a table listed most recently. A
+   * sender may list more segments than the list holds, and lists them again
+   * with every table. */
+  struct nip_rep_past {
+    uint64_t            seq;
+    struct nip_rep_file file;
+  }           past[NIP_REP_PAST];
+  int         npast;
+  int         pastpos;          /* where the next one is written */
   uint64_t    back;             /* the segment last told that is before the newest one ... */
   int         nback;            /* ... and how many such came one after the other */
 } nip_rep_t;
@@ -232,6 +246,7 @@ struct nip {
   nip_track_t    trk[2];        /* the variant (video, or all of a TS), its audio rendition */
   uint64_t       next_seq;      /* the segment that goes out next */
   int            started;
+  int            retaken;       /* times another variant took the place of the one taken */
   nip_pending_t  pending[NIP_PENDING];
   int            npending;
   /* segments of a TS: the other variants (by falling rate), which one the
@@ -560,7 +575,7 @@ nip_header_end ( const char *p, const char *end, const char **body )
 /* a service description (3GPP TS 26.346, 5.2.2): the services it describes,
  * each with a name and the address of its manifest */
 static void
-nip_description ( nip_t *n, xml_span_t doc )
+nip_description ( nip_t *n, xml_span_t doc, uint32_t file )
 {
   xml_span_t tag;
   xml_span_t body;
@@ -570,10 +585,12 @@ nip_description ( nip_t *n, xml_span_t doc )
   nip_note_t *nt;
   char lang[16];
   char v[sizeof(nt->text)];
+  int i;
 
   while (n->ndescs < NIP_NOTES && xml_next(&doc, "userServiceDescription", &tag, &body)) {
     nt = &n->descs[n->ndescs];
     nt->text[0] = nt->url[0] = '\0';
+    nt->file = file;
     for (in = body; xml_next(&in, "name", &t2, &b2); ) {
       xml_text(b2, v, sizeof(v));
       if (!xml_attr(t2, "lang", lang, sizeof(lang)))
@@ -584,16 +601,26 @@ nip_description ( nip_t *n, xml_span_t doc )
     in = body;
     if (nt->text[0] && xml_next(&in, "appService", &t2, &b2) &&
         xml_attr(t2, "appServiceDescriptionURI", nt->url, sizeof(nt->url)) &&
-        (nip_ext(nt->url, ".m3u8") || nip_ext(nt->url, ".mpd")))
-      n->ndescs++;
+        (nip_ext(nt->url, ".m3u8") || nip_ext(nt->url, ".mpd"))) {
+      /* (a manifest that another file described before: the newer
+       * description takes the place of that one) */
+      for (i = 0; i < n->ndescs && (n->descs[i].file == file || !nip_same(n->descs[i].url, nt->url)); i++)
+        ;
+      if (i < n->ndescs)
+        n->descs[i] = *nt;
+      else
+        n->ndescs++;
+    }
   }
 }
 
 /* the service announcement of 3GPP (TS 26.346, 11): one file of many parts
  * (RFC 2387) - the descriptions of the services among the playlists and the
- * initialisation segments of all of them */
+ * initialisation segments of all of them. A stream may send several such
+ * files: the descriptions in a file replace those that were read from the
+ * same file before, and those that another file has for the same manifest. */
 static void
-nip_descriptions ( nip_t *n, const char *txt, size_t len )
+nip_descriptions ( nip_t *n, const char *url, const char *txt, size_t len )
 {
   static const char param[] = "boundary=";
   const char *end = txt + len;
@@ -604,6 +631,9 @@ nip_descriptions ( nip_t *n, const char *txt, size_t len )
   const char *next;
   char sep[80] = "\n--";       /* (a boundary has 70 bytes at most) */
   char stop;
+  const uint32_t file = nip_url_sum(url);
+  int i;
+  int k;
 
   if (p == head || (n->descs == NULL && (n->descs = calloc(NIP_NOTES, sizeof(*n->descs))) == NULL))
     return;
@@ -614,7 +644,13 @@ nip_descriptions ( nip_t *n, const char *txt, size_t len )
   if (q == p || (size_t)(q - p) >= sizeof(sep) - 3)
     return;
   nip_copyn(sep + 3, sizeof(sep) - 3, p, (size_t)(q - p));
-  n->ndescs = 0;
+  for (i = 0, k = 0; i < n->ndescs; i++)
+    if (n->descs[i].file != file) {
+      if (k != i)
+        n->descs[k] = n->descs[i];
+      k++;
+    }
+  n->ndescs = k;
   /* (the first one may follow the empty line right away) */
   for (p = nip_find(body - 1, end, sep, strlen(sep)); p < end; p = next) {
     p += strlen(sep);
@@ -623,7 +659,7 @@ nip_descriptions ( nip_t *n, const char *txt, size_t len )
     next = nip_find(p, end, sep, strlen(sep));
     head = nip_header_end(p, next, &body);
     if (nip_find_word(p, head, "application/mbms-user-service-description+xml") < head)
-      nip_description(n, (xml_span_t){ body, next });
+      nip_description(n, (xml_span_t){ body, next }, file);
   }
 }
 
@@ -2313,14 +2349,17 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
 /* what the service plays: the presentation whose master playlist names a
  * media playlist of its session as a variant - the master may come in
  * another session -, of its variants there the one of the highest rate. The
- * variant taken stays (the rates of a master change with every edition) -
- * but of a presentation that comes as HLS and as DASH, the kind asked for
- * takes the place of the other one as long as nothing went out yet: which
- * one was seen first is by chance */
+ * variant taken stays once something of it went out (the rates of a master
+ * change with every edition). Until then one of a higher rate that is seen
+ * takes its place, and of a presentation that comes as HLS and as DASH the
+ * kind asked for takes the place of the other one: which one was seen
+ * first is by chance */
 static void
 nip_choose ( nip_t *n )
 {
   nip_master_t *m;
+  const hls_variant_t *cur = NULL;
+  int other = 0;
   int best = -1;
   int bv = -1;
   int v;
@@ -2332,7 +2371,15 @@ nip_choose ( nip_t *n )
     if (n->started || n->master < 0)
       return;
     m = &n->masters[n->master];
-    if ((m->dash != NULL) == n->prefer_dash || !nip_twin(n, m, n->me))
+    /* (the kind not asked for: left for its twin, whatever the rates) */
+    other = (m->dash != NULL) != n->prefer_dash && nip_twin(n, m, n->me);
+    for (v = 0; !other && v < m->master.nvariants; v++)
+      if (nip_same(m->master.variant[v].url, n->trk[0].url))
+        cur = &m->master.variant[v];
+    /* (what it has is not a variant of its master any more, or it was taken
+     * anew often enough: rates that go up and down must not keep it from
+     * starting) */
+    if (!other && (cur == NULL || n->retaken >= NIP_RETAKES))
       return;
   }
   for (i = 0; i < n->nmasters; i++) {
@@ -2347,8 +2394,14 @@ nip_choose ( nip_t *n )
       bv = v;
     }
   }
-  if (best >= 0)
-    nip_take(n, &n->masters[best], bv);
+  if (best < 0)
+    return;
+  if (cur != NULL) {
+    if (n->masters[best].master.variant[bv].bandwidth <= cur->bandwidth)
+      return;
+    n->retaken++;
+  }
+  nip_take(n, &n->masters[best], bv);
 }
 
 /* the presentation began anew: it begins again with the first segment that
@@ -2533,12 +2586,64 @@ nip_rep_other ( const struct nip_rep_file *was, const flute_file_t *f )
   return was->length != 0 && f->length != 0 && was->length != f->length;
 }
 
+/* The file a table tells for a segment is the one that was told before: the
+ * same object, or one with the same checksum. */
+static int
+nip_rep_same ( const struct nip_rep_file *was, const flute_file_t *f )
+{
+  return was->toi == f->toi ||
+         (was->md5[0] != '\0' && f->md5[0] != '\0' && !strncmp(was->md5, f->md5, sizeof(was->md5) - 1));
+}
+
 static void
 nip_rep_file ( struct nip_rep_file *rf, const flute_file_t *f )
 {
   rf->toi = f->toi;
   rf->length = f->length;
   nip_copy(rf->md5, sizeof(rf->md5), f->md5);
+}
+
+/* Remember a segment that is older than the list: one that leaves the list
+ * at its front, or one that came too late to get into it. The caller fills
+ * in the file that is returned. */
+static struct nip_rep_file *
+nip_rep_past_add ( nip_rep_t *rp, uint64_t seq )
+{
+  struct nip_rep_past *pa = &rp->past[rp->pastpos];
+
+  pa->seq = seq;
+  rp->pastpos = (rp->pastpos + 1) % NIP_REP_PAST;
+  if (rp->npast < NIP_REP_PAST)
+    rp->npast++;
+  return &pa->file;
+}
+
+/* The file of a segment older than the list, or NULL when the segment is
+ * not remembered. */
+static struct nip_rep_file *
+nip_rep_past_find ( nip_rep_t *rp, uint64_t seq )
+{
+  int i;
+
+  for (i = 0; i < rp->npast; i++)
+    if (rp->past[i].seq == seq)
+      return &rp->past[i].file;
+  return NULL;
+}
+
+/* A segment that the list does not have, with a number between two that it
+ * has: when its file lies between their files as well (by the TOI), a table
+ * listed it late - after a break in reception, or because the table is not
+ * sorted by number. That is no sign of a restart. */
+static int
+nip_rep_late ( const nip_rep_t *rp, const flute_file_t *f, uint64_t seq )
+{
+  int j;
+
+  for (j = 0; j < rp->media.nsegments && rp->media.segment[j].seq < seq; j++)
+    ;
+  return j > 0 && j < rp->media.nsegments &&
+         rp->file[j - 1].toi < f->toi && f->toi < rp->file[j].toi;
 }
 
 /* a segment before the newest one of the list that the list does not have:
@@ -2577,6 +2682,7 @@ nip_rep_trim ( nip_master_t *m, uint64_t seq )
     while (rp->media.nsegments > 0 && rp->media.segment[rp->media.nsegments - 1].seq > seq)
       rp->media.nsegments--;
     rp->nback = 0;
+    rp->npast = rp->pastpos = 0;
   }
 }
 
@@ -2592,6 +2698,7 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
   nip_rep_t *rp;
   hls_media_t *md;
   const dash_rep_t *r;
+  struct nip_rep_file *past = NULL;
   char url[HLS_URL];
   uint64_t num;
   uint64_t step;
@@ -2619,6 +2726,7 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
       if (md->by_time != r->by_time) {          /* (the MPD names them another way now) */
         md->nsegments = 0;
         md->by_time = r->by_time;
+        rp->npast = rp->pastpos = 0;
       }
       for (j = 0; j < md->nsegments && md->segment[j].seq != num; j++)
         ;
@@ -2630,16 +2738,30 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
         anew = 1;
         md->nsegments = j;                      /* (it comes in there again) */
       } else if (md->nsegments > 0 && num < md->segment[md->nsegments - 1].seq) {
-        /* (far behind what it has, or the numbers go on from there) */
-        anew = num + 2 * HLS_SEGMENTS * step < md->segment[0].seq || nip_rep_back(n, rp, f, num, step);
+        past = nip_rep_past_find(rp, num);
+        if (past != NULL && nip_rep_same(past, f)) {
+          nip_rep_file(past, f);
+          return;                               /* (older than the list, and a table lists it again) */
+        }
+        if (past != NULL && nip_rep_other(past, f)) {
+          anew = 1;
+        } else if (!nip_rep_late(rp, f, num)) {
+          /* (far behind what it has, or the numbers go on from there) */
+          anew = num + 2 * HLS_SEGMENTS * step < md->segment[0].seq || nip_rep_back(n, rp, f, num, step);
+        }
       } else {
         rp->nback = 0;
       }
-      if (anew)
+      if (anew) {
         nip_rep_trim(m, num + step / 2);
+        past = NULL;
+      }
       if (md->nsegments == HLS_SEGMENTS) {
-        if (num < md->segment[0].seq)
+        if (num < md->segment[0].seq) {
+          nip_rep_file(past != NULL ? past : nip_rep_past_add(rp, num), f);
           return;
+        }
+        *nip_rep_past_add(rp, md->segment[0].seq) = rp->file[0];
         memmove(&md->segment[0], &md->segment[1], (HLS_SEGMENTS - 1) * sizeof(md->segment[0]));
         memmove(&rp->file[0], &rp->file[1], (HLS_SEGMENTS - 1) * sizeof(rp->file[0]));
         md->nsegments--;
@@ -2748,7 +2870,7 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
       nip_names(n);
     break;
   case NIP_F_USD:
-    nip_descriptions(n, (const char *)data, len);
+    nip_descriptions(n, f->location, (const char *)data, len);
     if (n->port != 0)
       nip_names(n);
     break;
