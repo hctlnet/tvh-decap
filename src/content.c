@@ -272,23 +272,25 @@ decap_gse_text ( const gse_stats_result_t *r, int64_t us, char *buf, size_t len 
   size_t n;
   const char *s;
   char tmp[16];
+  char name[40];
   int shown = 0;
   int i;
 
   for (i = 0; i < r->nprotos; i++) {
     all += r->protos[i].bytes;
-    if (r->protos[i].type == 0x0800)
-      v4 += r->protos[i].bytes;
+    v4 += r->protos[i].ip4;
   }
   /* what the stream carries first (a short field cuts the end): the IP
-   * traffic, the other protocol types; then the share of IPv4 */
+   * traffic, the other protocol types - one whose PDUs hold datagrams says
+   * so -; then the share of IPv4, in PDUs of whatever type */
   n = decap_ip_text(&r->ip, us, buf, len);
   for (i = 0; i < r->nprotos && shown < 3 && v4 < all; i++) {
     if (r->protos[i].type == 0x0800)
       continue;
     s = n ? "; " : "";
-    text_share(buf, len, &n, gse_type_name(r->protos[i].type, tmp, sizeof(tmp)),
-               r->protos[i].bytes, all, &s);
+    snprintf(name, sizeof(name), "%s%s", gse_type_name(r->protos[i].type, tmp, sizeof(tmp)),
+             r->protos[i].ip4 ? " with IPv4" : "");
+    text_share(buf, len, &n, name, r->protos[i].bytes, all, &s);
     shown++;
   }
   if (r->nprotos == 0) {

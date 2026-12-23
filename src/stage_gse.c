@@ -20,6 +20,8 @@
 /*
  * gse: the IP datagrams of a GSE stream (TS 102 606), from the BBFrames of
  * one stream of a GS input. Address: "stream=<n>", "" for the single stream.
+ * The PDUs that are datagrams, and those of VSAT hubs that hold one
+ * (gse_pdu_ip()).
  */
 
 #include "stage_util.h"
@@ -149,14 +151,15 @@ gse_stage_open ( const decap_host_t *h, const char *address, decap_out_cb_t out,
   return g;
 }
 
-/* the PDUs that are IP */
+/* the PDUs that are IP, or hold it */
 static void
 gse_stage_pdu ( void *opaque, const gse_pdu_t *pdu )
 {
   gse_stage_t *g = opaque;
-  const decap_unit_t u = { .data = pdu->data, .len = pdu->len, .stream = 0, .flags = 0 };
+  decap_unit_t u = { .stream = 0, .flags = 0 };
+  int v6;
 
-  if (pdu->protocol_type != 0x0800 && pdu->protocol_type != 0x86dd)
+  if ((u.data = gse_pdu_ip(pdu, &u.len, &v6)) == NULL)
     return;
   g->datagrams++;
   g->out(g->opaque, &u);

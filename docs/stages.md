@@ -83,6 +83,28 @@ dropped and counted as an error. After 32 wrong ones in a row the stream is
 taken not to have it any more. The stage reports such a stream once in the
 log of the host. A stream without such checksums is read as usual.
 
+## Datagrams in GSE PDUs of type 0x0002
+
+The hubs of some VSAT networks send their IP traffic in PDUs of the type
+0x0002 - not what the registry of the types means by that number (a
+concatenation of TS packets). Such a PDU begins with a header of 3 bytes;
+then comes an IPv4 datagram, either as it is or in an Ethernet frame, and
+2 more bytes. This is how carriers on 36E, 19.2E and 0.8W showed it
+(December 2026); what the 3 and the 2 bytes mean is not known.
+
+`gse` gives the datagram of such a PDU when it is one by its content: the
+checksum of the IPv4 header is right and its total length is, with the 2
+bytes, exactly what is left of the PDU (in an Ethernet frame after the two
+addresses and the type of IPv4). Other PDUs of that type are left out as
+before. The info of a find names the type as `type 0x0002 with IPv4` then,
+and its datagrams count for the IP traffic and for the share of IPv4.
+
+A PDU of that type in two fragments is not read. On the carrier on 36E
+the second fragment of each such PDU came with the fragment ID after that
+of the first one, not with the same, so the two are not put together; the
+lengths do not add up as the standard has them either, and the last bytes
+of the second fragment are no CRC-32 as it defines one.
+
 ## What a find of `gse` and `mpe` says
 
 The info of a find of `gse` or `mpe` is the line Tvheadend shows as the

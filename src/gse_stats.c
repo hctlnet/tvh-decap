@@ -67,7 +67,7 @@ gse_stats_frame ( gse_stats_t *gs, const uint8_t *frame, size_t len )
 }
 
 static void
-gs_proto ( gse_stats_t *gs, const gse_pdu_t *pdu )
+gs_proto ( gse_stats_t *gs, const gse_pdu_t *pdu, size_t ip4 )
 {
   gse_stats_proto_t *p;
   int i;
@@ -84,16 +84,24 @@ gs_proto ( gse_stats_t *gs, const gse_pdu_t *pdu )
   p = &gs->r.protos[i];
   p->pdus++;
   p->bytes += pdu->len;
+  p->ip4 += ip4;
 }
 
 void
 gse_stats_pdu ( gse_stats_t *gs, const gse_pdu_t *pdu )
 {
-  gs_proto(gs, pdu);
-  if (pdu->protocol_type == 0x0800)
-    ip_stats_ipv4(&gs->r.ip, pdu->data, pdu->len);
-  else if (pdu->protocol_type == 0x86dd)
-    ip_stats_ipv6(&gs->r.ip, pdu->data, pdu->len);
+  const uint8_t *ip;
+  size_t len = 0;
+  int v6 = 0;
+
+  ip = gse_pdu_ip(pdu, &len, &v6);
+  gs_proto(gs, pdu, ip != NULL && !v6 ? len : 0);
+  if (ip == NULL)
+    return;
+  if (v6)
+    ip_stats_ipv6(&gs->r.ip, ip, len);
+  else
+    ip_stats_ipv4(&gs->r.ip, ip, len);
 }
 
 static int

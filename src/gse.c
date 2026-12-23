@@ -580,3 +580,58 @@ gse_bbframe ( gse_t *g, const uint8_t *frame, size_t len,
     g->hem_sync = 0;
   }
 }
+
+/* **************************************************************************
+ * The IP datagram of a PDU
+ * *************************************************************************/
+
+#define GSE_TYPE_HUB    0x0002  /* as VSAT hubs use it */
+#define GSE_HUB_HEAD    3       /* its own header ... */
+#define GSE_HUB_TAIL    2       /* ... and what follows the datagram */
+#define GSE_ETHER_HEAD  14
+
+/* an IPv4 datagram of n bytes at p: its header says so, and sums up */
+static int
+gse_ipv4_is ( const uint8_t *p, size_t n )
+{
+  uint32_t sum = 0;
+  size_t hl, i;
+
+  if (n < 20 || (p[0] >> 4) != 4)
+    return 0;
+  hl = (size_t)(p[0] & 0x0f) * 4;
+  if (hl < 20 || hl > n || (((size_t)p[2] << 8) | p[3]) != n)
+    return 0;
+  for (i = 0; i < hl; i += 2)
+    sum += ((uint32_t)p[i] << 8) | p[i + 1];
+  sum = (sum & 0xffff) + (sum >> 16);
+  sum = (sum & 0xffff) + (sum >> 16);
+  return sum == 0xffff;
+}
+
+const uint8_t *
+gse_pdu_ip ( const gse_pdu_t *pdu, size_t *len, int *v6 )
+{
+  const uint8_t *p = pdu->data;
+  size_t n = pdu->len;
+
+  *v6 = pdu->protocol_type == 0x86dd;
+  *len = n;
+  if (pdu->protocol_type == 0x0800 || pdu->protocol_type == 0x86dd)
+    return p;
+  if (pdu->protocol_type != GSE_TYPE_HUB || n < GSE_HUB_HEAD + 20 + GSE_HUB_TAIL)
+    return NULL;
+  p += GSE_HUB_HEAD;
+  n -= GSE_HUB_HEAD + GSE_HUB_TAIL;
+  if (!gse_ipv4_is(p, n)) {
+    /* an Ethernet frame: its two addresses, the type of IPv4, the datagram */
+    if (n < GSE_ETHER_HEAD + 20 || p[12] != 0x08 || p[13] != 0x00)
+      return NULL;
+    p += GSE_ETHER_HEAD;
+    n -= GSE_ETHER_HEAD;
+    if (!gse_ipv4_is(p, n))
+      return NULL;
+  }
+  *len = n;
+  return p;
+}

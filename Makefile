@@ -119,7 +119,7 @@ $(BUILD)/gs-plain: test/gs-plain.c $(BUILD)/libtvhdecap.a
 
 # the parsers by themselves, with input made for a case (their headers are
 # those of the library inside)
-UNITS := gse-bounds mpe-pointer gs-loss gse-gap gs-order gs-kind bbf-crc gse-fsum addr-options ip-kind rtp-numbers
+UNITS := gse-bounds mpe-pointer gs-loss gse-gap gs-order gs-kind bbf-crc gse-fsum gse-hub addr-options ip-kind rtp-numbers
 $(UNITS:%=$(BUILD)/%): $(BUILD)/%: test/%.c $(BUILD)/libtvhdecap.a $(wildcard src/*.h)
 	$(CC) $(OPT) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc -o $@ $< $(BUILD)/libtvhdecap.a
 
