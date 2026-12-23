@@ -53,7 +53,9 @@ its manifest in the service information file of the stream, where the
 operator wrote one, else by its service description of 3GPP (TS 26.346: a
 `multipart/related` file with a name for each manifest, the English one of
 several), else by the directory of its manifest. Nothing is matched by the
-likeness of names.
+likeness of names. A stream may send several files of service descriptions:
+their names are kept side by side, and a newer description of a manifest
+replaces an older one.
 
 A name the host gives the stream (`info()`, "name") goes before all of
 these; provider, logo and guide are still those of the service list.
@@ -107,6 +109,14 @@ already (by its Content-MD5, else its length), when a number is far behind
 all that are known, or when segments before the newest one come one after
 the other: two whose files are younger than that of the newest one, four
 otherwise. The segments until then are lost.
+
+A table that lists old segments again is not a restart. The list of a
+representation keeps 64 segments, and the 128 before them are remembered by
+their files: the same file under its number changes nothing, another file
+is a restart. A segment that a table lists late is not a restart either,
+when both its number and its file (by the TOI) lie between those of two
+segments that are known. A table that lists more than 192 segments of a
+representation is beyond this.
 
 A service that comes as both, HLS and DASH of the same segments in one
 session (SES on 19.2E sends each of its services so), is one service: a probe
