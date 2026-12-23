@@ -125,7 +125,7 @@ A host gets everything through `tvh_decap_host.h`:
 
 Stages and plugins are written against `tvh_decap.h`. The ABI is 4
 (`TVH_DECAP_ABI`); a plugin built for another ABI is refused when it is loaded.
-The version of the library is 0.8.0.
+The version of the library is 0.9.0.
 
 The rules of the interface are set out in [docs/interface.md](docs/interface.md):
 - which calls may come from which thread, and what may block;
