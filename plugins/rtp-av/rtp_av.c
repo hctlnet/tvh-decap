@@ -36,6 +36,7 @@
 #define RAV_SILENT      1         /* seconds of another stream: the one with the PCR has ended */
 #define RAV_SOURCE_GONE 5         /* 1/5 s of another source: the one before has ended */
 #define RAV_SOURCE_SURE 10        /* packets of a source, before a new one may take over at once */
+#define RAV_ANEW_CALM   250       /* packets of the group since a stream last started anew: it is steady again */
 #define RAV_REORDER     4         /* access units of H.264 decoded before one shown earlier, at most */
 #define RAV_AU_MAX      (4 << 20) /* bytes of an access unit */
 
@@ -46,6 +47,11 @@
 #define RAV_PID_AUDIO   0x0102    /* and on */
 #define RAV_PTS_START   900000    /* the first time of the TS: 10 s */
 #define RAV_PCR_AHEAD   63000     /* the PCR this much (0.7 s) before what the PES packets show */
+#define RAV_PCR_LEAST   18000     /* ... and at least this much (0.2 s) before those of every other stream */
+#define RAV_PCR_MOST    (RAV_PCR_AHEAD + RAV_APART * 90000)   /* the PCR is never more than this before them */
+#define RAV_PCR_SLACK   9000      /* a stream within this (0.1 s) of RAV_PCR_LEAST still needs the PCR where it is */
+#define RAV_PCR_CALM    (60 * 90000)  /* no stream needed it for a minute: the PCR goes back to RAV_PCR_AHEAD ... */
+#define RAV_PCR_EASE    200       /* ... by 1/200 of the time that passes (it runs 0.5 % fast meanwhile) */
 #define RAV_PSI_EVERY   9000      /* PAT and PMT every 100 ms ... */
 #define RAV_SDT_EVERY   90000     /* ... the SDT every second (of the PCR) */
 
@@ -198,6 +204,8 @@ rav_h264_sps ( const uint8_t *nal, size_t n, rav_sps_t *s )
   rav_bits_t r;
   size_t i;
   uint32_t profile, level, chroma = 1, poc, mbw, mbh, crop[4] = { 0, 0, 0, 0 };
+  uint64_t cut_w, cut_h;
+  int32_t delta;
   int frame_mbs_only, k, j, last, next, lists;
 
   if (n < 4 || (nal[0] & 0x1f) != 7)
@@ -231,8 +239,12 @@ rav_h264_sps ( const uint8_t *nal, size_t n, rav_sps_t *s )
       for (k = 0; k < lists; k++)
         if (rav_bit(&r))
           for (j = 0, last = next = 8; j < (k < 6 ? 16 : 64); j++) {
-            if (next)
-              next = (last + rav_se(&r) + 256) % 256;
+            if (next) {
+              delta = rav_se(&r);
+              if (delta < -128 || delta > 127)
+                return 0;       /* delta_scale has no other values */
+              next = (last + delta + 256) % 256;
+            }
             last = next ? next : last;
           }
     }
@@ -274,9 +286,13 @@ rav_h264_sps ( const uint8_t *nal, size_t n, rav_sps_t *s )
   /* the cropping is in units of 2 luma samples (4:2:0; 1 in 4:4:4 and
    * monochrome), vertically twice that for fields */
   k = chroma == 0 || chroma == 3 ? 1 : 2;
-  s->width = (int)(mbw * 16) - k * (int)(crop[0] + crop[1]);
-  s->height = (int)((2 - frame_mbs_only) * mbh * 16) -
-              (chroma == 1 ? 2 : 1) * (2 - frame_mbs_only) * (int)(crop[2] + crop[3]);
+  cut_w = (uint64_t)k * ((uint64_t)crop[0] + crop[1]);
+  cut_h = (uint64_t)(chroma == 1 ? 2 : 1) * (2 - frame_mbs_only) * ((uint64_t)crop[2] + crop[3]);
+  /* Cropping cannot take away the whole picture. */
+  if (cut_w >= mbw * 16 || cut_h >= (uint64_t)(2 - frame_mbs_only) * mbh * 16)
+    return 0;
+  s->width = (int)(mbw * 16 - cut_w);
+  s->height = (int)((2 - frame_mbs_only) * mbh * 16 - cut_h);
   return s->width >= 16 && s->height >= 16;
 }
 
@@ -450,6 +466,7 @@ typedef struct rav_track {
   uint64_t     heard;         /* its last packet, by the count of the group's ... */
   uint64_t     anew;          /* ... and where its time stamps started anew, */
   int64_t      anew_ext;      /* ... its time there */
+  unsigned     anew_run;      /* how often they started anew in close succession */
   int          told_apart;    /* since then: its reports do not fit the others' */
   int          beside_set;    /* since the stream with the PCR was last heard: */
   int64_t      beside_at;     /* ... its last time, and how much of it came */
@@ -495,6 +512,11 @@ struct rav {
   int64_t      last_sdt;
   int          have_pcr;
   int64_t      last_pcr;
+  int64_t      pcr_dts;       /* the latest DTS of the stream with the PCR */
+  int64_t      pcr_ahead;     /* how far the PCR is before that DTS: RAV_PCR_AHEAD, or more for a stream
+                               * that arrives later than the one with the PCR */
+  int64_t      pcr_tight;     /* that DTS when another stream last needed the PCR as far back as it is */
+  int64_t      pcr_rest;      /* on the way back: time that passed and is not counted yet */
   uint64_t     lost;
   uint64_t     errors;
   uint8_t      sec[TS_SECTION_MAX];
@@ -538,6 +560,7 @@ rav_create ( uint16_t tsid, const char *name, rav_out_t out, rav_log_t log, void
   rv->log = log;
   rv->opaque = opaque;
   rv->wanted = -1;
+  rv->pcr_ahead = RAV_PCR_AHEAD;
   return rv;
 }
 
@@ -829,14 +852,43 @@ static void
 rav_pes ( rav_t *rv, rav_track_t *t, const uint8_t *d, size_t n, int64_t pts, int64_t dts, int ra )
 {
   int64_t pcr = 0;
+  int64_t lead;
+  int64_t passed;
   const int with_pcr = t == rv->pcr;
 
   if (with_pcr) {
-    pcr = dts - RAV_PCR_AHEAD;
+    /* No stream has needed the PCR this far back for a while: it returns to
+     * its usual place in small steps, so that it never jumps. */
+    if (rv->have_pcr && rv->pcr_ahead > RAV_PCR_AHEAD && dts - rv->pcr_tight >= RAV_PCR_CALM) {
+      passed = dts - rv->pcr_dts;
+      if (passed > 90000)
+        passed = 90000;
+      if (passed > 0) {
+        passed += rv->pcr_rest;
+        rv->pcr_ahead -= passed / RAV_PCR_EASE;
+        rv->pcr_rest = passed % RAV_PCR_EASE;
+      }
+      if (rv->pcr_ahead < RAV_PCR_AHEAD)
+        rv->pcr_ahead = RAV_PCR_AHEAD;
+    }
+    rv->pcr_dts = dts;
+    pcr = dts - rv->pcr_ahead;
     if (rv->have_pcr && pcr < rv->last_pcr)
       pcr = rv->last_pcr;
     rv->last_pcr = pcr;
     rv->have_pcr = 1;
+  } else if (rv->have_pcr) {
+    /* A stream that arrives later than the one with the PCR would have its
+     * packets behind the PCR. The PCR is held back by as much as the stream
+     * is late, and stays there as long as the stream needs it. */
+    lead = dts - (rv->pcr_dts - rv->pcr_ahead);
+    if (lead < RAV_PCR_LEAST + RAV_PCR_SLACK)
+      rv->pcr_tight = rv->pcr_dts;
+    if (lead < RAV_PCR_LEAST && rv->pcr_ahead < RAV_PCR_MOST) {
+      rv->pcr_ahead += RAV_PCR_LEAST - lead;
+      if (rv->pcr_ahead > RAV_PCR_MOST)
+        rv->pcr_ahead = RAV_PCR_MOST;
+    }
   }
   if (!rv->have_pcr)
     return;                     /* nothing before the first PCR */
@@ -1011,6 +1063,12 @@ rav_anew ( rav_t *rv, rav_track_t *t )
   int64_t at;
   int i;
 
+  /* A stream whose time stamps jump with every packet would write a log line
+   * for each one: restarts in close succession are logged once. */
+  if (t->anew_run == 0 || rv->packets - t->anew >= RAV_ANEW_CALM)
+    t->anew_run = 1;
+  else if (t->anew_run < 3)
+    t->anew_run++;
   t->anew = rv->packets;
   t->told_apart = 0;
   t->au_open = t->fu_open = 0;
@@ -1027,7 +1085,11 @@ rav_anew ( rav_t *rv, rav_track_t *t )
   rav_clock_move(&t->ck, at - rav_clock_now(&t->ck));
   rav_moved(rv, t, 0);
   t->anew_ext = t->ck.rtp.ext_max;
-  rav_logf(rv, 6, "port %u: its time stamps start anew", t->port);
+  if (t->anew_run == 1)
+    rav_logf(rv, 6, "port %u: its time stamps start anew", t->port);
+  else if (t->anew_run == 2)
+    rav_logf(rv, 5, "port %u: its time stamps keep starting anew, not logged again until the stream is steady",
+             t->port);
 }
 
 /* is a packet one of the stream's source? A new source takes over at once (a

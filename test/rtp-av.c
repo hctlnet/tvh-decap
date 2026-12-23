@@ -25,6 +25,9 @@
  * time it was taken at, so the TS shows how far the two are apart. Through
  * all of it the TS has to hold: continuity counters, a PCR that never goes
  * back, its PID in the PMT, the tables ten times a second, DTS that go up.
+ * Further cases: pictures that arrive long after their sound and are on time
+ * again later, time stamps that jump with every packet, and parameter sets
+ * with values out of range.
  *
  * In place of opus_aac.c, which needs libavcodec, there is one here that
  * codes nothing, but holds two frames back as the encoder does.
@@ -145,6 +148,9 @@ static int pcr_any, pmt_pcr_pid, cc[0x2000], gap_ok;
 static int pmt_audio, pmt_video, pmt_version;
 static struct { int any; int64_t dts; double off, taken; unsigned n; } es[8];   /* video, then the sounds */
 static unsigned pats, flags;
+static unsigned behind;         /* PES packets whose DTS was before the PCR */
+static int64_t ahead;           /* how far the PCR was before the last PES packet of its stream ... */
+static int64_t eased;           /* ... and the most this shrank from one packet to the next */
 static double worst;            /* s: how far picture and first sound were apart */
 
 static void
@@ -206,6 +212,12 @@ ts_in ( void *opaque, const uint8_t *t, size_t len )
     dts = (t[o + 7] & 0x40) ? stamp(t + o + 14) : pts;
     hold("the DTS go up", !es[k].any || dts > es[k].dts);
     hold("no DTS after its PTS", dts <= pts);
+    behind += pcr_any && dts < pcr;
+    if (pcr_any && pid == pmt_pcr_pid) {
+      if (ahead - (dts - pcr) > eased)
+        eased = ahead - (dts - pcr);
+      ahead = dts - pcr;
+    }
     es[k].any = 1;
     es[k].dts = dts;
     es[k].n++;
@@ -238,11 +250,13 @@ typedef struct src {
 static rav_t *rv;
 static src_t v, a[6], twin;     /* twin: sends on the port of the first sound */
 static int tick, verbose;
+static unsigned anews;          /* log lines about time stamps that started anew */
 
 static void
 tell ( void *opaque, int level, const char *msg )
 {
   (void)opaque;
+  anews += strstr(msg, "anew") != NULL;
   if (verbose)
     printf("      %7.2f s, level %d: %s\n", tick * 0.02, level, msg);
 }
@@ -378,7 +392,8 @@ begin ( int sounds, int video )
     cc[i] = -1;
   memset(es, 0, sizeof(es));
   pcr_any = gap_ok = pmt_pcr_pid = pmt_audio = pmt_video = 0;
-  pats = flags = 0;
+  pats = flags = behind = anews = 0;
+  ahead = eased = 0;
   broken = NULL;
   worst = 0;
   tick = 0;
@@ -423,6 +438,82 @@ check ( const char *what, double seconds, double apart )
   }
 }
 
+/* ---- a sequence parameter set, written bit by bit ------------------------ */
+
+static uint8_t sps_b[64];
+static size_t sps_n;            /* bits */
+
+static void
+sps_bits ( uint32_t v, int n )
+{
+  while (n-- > 0) {
+    if ((v >> n) & 1)
+      sps_b[sps_n >> 3] |= (uint8_t)(0x80 >> (sps_n & 7));
+    sps_n++;
+  }
+}
+
+static void
+sps_ue ( uint32_t v )
+{
+  const uint64_t code = (uint64_t)v + 1;
+  int len = 0;
+
+  while (code >> (len + 1))
+    len++;
+  sps_bits(0, len);
+  sps_bits(1, 1);
+  sps_bits((uint32_t)(code - ((uint64_t)1 << len)), len);
+}
+
+/* 1280x720, High profile. delta: the code of the first delta_scale of a
+ * scaling list (0: the SPS has no scaling lists); crop: frame_crop_left_offset.
+ * Returns what rav_h264_sps() says of it. */
+static int
+sps_reads ( uint32_t delta, uint32_t crop, rav_sps_t *sps )
+{
+  int i;
+
+  memset(sps_b, 0, sizeof(sps_b));
+  sps_n = 0;
+  sps_bits(0x67, 8);
+  sps_bits(100, 8);
+  sps_bits(0, 8);
+  sps_bits(31, 8);
+  sps_ue(0);
+  sps_ue(1);                    /* 4:2:0 */
+  sps_ue(0);
+  sps_ue(0);
+  sps_bits(0, 1);
+  sps_bits(delta != 0, 1);
+  if (delta != 0) {
+    sps_bits(1, 1);             /* the first list is there: 16 values */
+    sps_ue(delta);
+    for (i = 1; i < 16; i++)
+      sps_ue(0);
+    sps_bits(0, 7);             /* the other seven are not */
+  }
+  sps_ue(0);
+  sps_ue(0);
+  sps_ue(0);
+  sps_ue(1);
+  sps_bits(0, 1);
+  sps_ue(79);
+  sps_ue(44);
+  sps_bits(1, 1);
+  sps_bits(1, 1);
+  sps_bits(crop != 0, 1);
+  if (crop != 0) {
+    sps_ue(crop);
+    sps_ue(0);
+    sps_ue(0);
+    sps_ue(0);
+  }
+  sps_bits(0, 1);
+  sps_bits(1, 1);
+  return rav_h264_sps(sps_b, (sps_n + 7) / 8, sps);
+}
+
 int
 main ( int argc, char **argv )
 {
@@ -430,7 +521,10 @@ main ( int argc, char **argv )
   const double came = 0.36;     /* timed by when it came: 0.3 s and a picture */
   static const uint16_t none[] = { 0, 0x100, 0x101 };
   static const uint16_t second[] = { 0, 0x100, 0x101, 0x103 };
+  rav_sps_t sps = { 0 };
   uint64_t n;
+  int64_t back;
+  int i;
 
   (void)argv;
   verbose = argc > 1;
@@ -602,6 +696,64 @@ main ( int argc, char **argv )
   ok("someone takes the second", coded - n == 1000, "%.0f packets", (double)(coded - n));
   rav_out_pids(rv, NULL, -1);
   check("all of them again", 10, step);
+
+  /* The pictures arrive a second after the sound that was taken with them.
+   * Once the TS has settled, none of them may be behind the PCR. */
+  begin(1, 1);
+  v.late = 1;
+  run(20, 1);
+  behind = 0;
+  check("pictures a second after their sound", 20, step);
+  ok("pictures a second after their sound: none is behind the PCR", behind == 0, "%.0f of them", behind);
+  /* As long as they are late, the PCR stays that far back. */
+  back = ahead;
+  run(180, 1);
+  ok("... and the PCR stays back for them as long as they are late",
+     behind == 0 && ahead >= back && back > 90000, "%.3f s before the sound", ahead / 90000.0);
+  /* They are on time again: nothing happens for a minute, then the PCR goes
+   * back to 0.7 s before the sound, a little with every packet. */
+  back = ahead;
+  v.late = 0;
+  run(50, 1);
+  ok("pictures on time again: the PCR stays where it was for a minute", ahead == back,
+     "%.3f s before the sound", ahead / 90000.0);
+  eased = 0;
+  run(200, 1);
+  check("pictures on time again", 20, step);
+  ok("pictures on time again: the PCR is back at 0.7 s before the sound", ahead == 63000,
+     "%.3f s", ahead / 90000.0);
+  ok("... and it went there slowly, never more than a millisecond at once", eased > 0 && eased <= 90,
+     "%.2f ms", eased / 90.0);
+  ok("... with no picture behind it", behind == 0, "%.0f of them", behind);
+
+  /* Every packet of the sound is 20 s after the one before, for 10 s. */
+  begin(1, 1);
+  run(20, 1);
+  anews = 0;
+  for (i = 0; i < 500; i++) {
+    a[0].ts0 += 48000 * 20;
+    run(0.02, 1);
+  }
+  ok("time stamps that jump with every packet are logged twice, not every time", anews == 2,
+     "%.0f lines", anews);
+  run(20, 1);
+  anews = 0;
+  a[0].ts0 += 48000 * 20;
+  run(1, 1);
+  ok("... and once more when the stream was steady in between", anews == 1, "%.0f lines", anews);
+
+  i = sps_reads(0, 0, &sps);
+  ok("a parameter set of 1280x720 reads", i == 1 && sps.width == 1280 && sps.height == 720,
+     "width %.0f", sps.width);
+  i = sps_reads(2, 4, &sps);
+  ok("... also with a scaling list and with cropping", i == 1 && sps.width == 1272 && sps.height == 720,
+     "width %.0f", sps.width);
+  i = sps_reads(0xfffffffdu, 0, &sps);
+  ok("a parameter set whose scaling list has a value out of range is refused", i == 0,
+     "it reads, width %.0f", sps.width);
+  i = sps_reads(0, 0x7fffffff, &sps);
+  ok("a parameter set whose cropping is larger than the picture is refused", i == 0,
+     "it reads, width %.0f", sps.width);
 
   no_codec = 1;
   begin(1, 0);
