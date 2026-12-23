@@ -233,6 +233,15 @@ How the streams are timed:
 - The PCR is with the first audio stream, or with the video when there is no
   audio. When that stream ends, the PCR goes to one that is still there, with a
   new version of the PMT.
+- The PCR is 0.7 s before the packets of its stream. A stream that arrives
+  later than that one (pictures that come some time after their sound) would
+  have its packets behind the PCR. The PCR is then held back until it is 0.2 s
+  before the packets of that stream too, by 5 s at most, and stays there as
+  long as the stream needs it. Nothing is buffered: a player that follows the
+  PCR plays such a TS later by that much.
+- When no stream has needed the PCR that far back for a minute, it goes back
+  to 0.7 s slowly: it runs 0.5 % fast until it is there, or until a stream is
+  within 0.3 s of it again.
 
 One video and four audio streams go into the TS, at most. Audio nobody takes
 (`out_pids()`) is not coded, but for the stream that has the PCR.
