@@ -43,6 +43,18 @@ typedef struct gse_pdu {
 
 typedef void (*gse_pdu_cb_t) ( void *opaque, const gse_pdu_t *pdu );
 
+/*
+ * The IP datagram a PDU is, or holds. A PDU of the type of IPv4 or of IPv6
+ * is one. One of the type 0x0002, as the hubs of VSAT networks send it (not
+ * what the registry of the types means by that number), holds one behind a
+ * header of 3 bytes - as it is, or in an Ethernet frame - and has 2 bytes
+ * after it. Such a PDU is taken by what is in it, not by its type: an IPv4
+ * header whose checksum is right and whose total length is, with those 2
+ * bytes, what is left of the PDU. NULL: the PDU is no datagram and holds
+ * none; else the datagram, its length and whether it is IPv6.
+ */
+const uint8_t *gse_pdu_ip ( const gse_pdu_t *pdu, size_t *len, int *v6 );
+
 typedef struct gse_counts {
   uint64_t frames;               /* BBFrames taken */
   uint64_t crc_errors;           /* PDUs whose CRC-32 was wrong */

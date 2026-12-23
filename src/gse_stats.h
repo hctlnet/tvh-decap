@@ -25,8 +25,8 @@
 
 /*
  * What the PDUs of a GSE stream (continuous, GSE-HEM) are, from its
- * BBFrames: their protocol types, and what the IPv4 and IPv6 ones carry
- * (ip_stats.h) - what the info line of a find says.
+ * BBFrames: their protocol types, and what the datagrams carry that they
+ * are or hold (gse_pdu_ip(), ip_stats.h) - what the info line of a find says.
  * Plain computation: no tvheadend state, no locks.
  */
 
@@ -35,12 +35,13 @@
 typedef struct gse_stats_proto {
   uint16_t type;
   uint64_t pdus, bytes;
+  uint64_t ip4;         /* of the bytes: the IPv4 datagrams its PDUs are or hold */
 } gse_stats_proto_t;
 
 typedef struct gse_stats_result {
   int               nprotos;        /* 0: no PDU came */
   gse_stats_proto_t protos[GSE_STATS_PROTOS];   /* by bytes, the most first */
-  ip_stats_t        ip;             /* of the IPv4 and IPv6 PDUs */
+  ip_stats_t        ip;             /* of the PDUs that are IP, or hold it */
 } gse_stats_result_t;
 
 typedef struct gse_stats gse_stats_t;
