@@ -10,7 +10,16 @@ with a description in SDP) to 224.2.127.254:9875, as a sender of radio feeds has
   7  one with two streams
   8  one at 239.1.2.11:5011 in PID 504 whose information line is its session name: "Same"
   9  one at 239.1.2.12:5012 in PID 505 with a session name and an information line of 40 characters each
- 10  a datagram to that port that is no announcement"""
+ 10  a datagram to that port that is no announcement
+ 11  one at 239.1.2.13:5013 in PID 506 that says it is written in ISO-8859-1: "Rádio Montanhã"
+ 12  the same bytes at 239.1.2.14:5014 in PID 507, and nothing that says so
+ 13  a session with a picture in H.264 and sound in Opus, 239.1.2.15:5020 and :5022 in PID 508: "Picture"
+ 14  one with sound in Opus alone at 239.1.2.16:5024 in PID 509: "Sound"
+ 15  another one at that group, port 5026: "Beside"
+ 16  number 14 again
+ 17  a session without a name ("-") at 239.1.2.17:5030 in PID 510, with an information line "By its line"
+ 18  a session whose streams are at two groups, 239.1.2.18:5032 and 239.1.2.19:5034 in PID 511: "Apart"
+"""
 import struct, sys
 out, pid = sys.argv[1], int(sys.argv[2])
 g = bytes([224, 2, 127, 254])
@@ -43,6 +52,14 @@ def sdp(name, info, group, port, xpid, media=1):
     return s.encode()
 
 
+def session(name, streams, info=None, xpid=0):
+    """a session with streams of several kinds: (kind, port, group, its line a=rtpmap)"""
+    s = "v=0\r\no=- 2 1 IN IP4 10.0.0.1\r\ns=%s\r\n" % name + ("i=%s\r\n" % info if info else "") + "t=0 0\r\n"
+    for kind, port, group, rtpmap in streams:
+        s += "m=%s %d RTP/AVP 97\r\nc=IN IP4 %s/16\r\na=rtpmap:97 %s\r\na=X-PID:%d\r\n" % (kind, port, group, rtpmap, xpid)
+    return s.encode()
+
+
 def sap(body, flags=0x20, typ=True):
     return bytes([flags, 0]) + struct.pack(">H", 7) + bytes([10, 0, 0, 1]) + (b"application/sdp\0" if typ else b"") + body
 
@@ -56,7 +73,16 @@ msgs = [sap(sdp("First", "Radio One", "239.1.2.6", 5006, 500)),
         sap(sdp("Two", None, "239.1.2.10", 5010, 503, media=2)),
         sap(sdp("Same", "Same", "239.1.2.11", 5011, 504)),
         sap(sdp("S" * 40, "I" * 40, "239.1.2.12", 5012, 505)),
-        b"no announcement at all"]
+        b"no announcement at all",
+        sap(sdp("Rádio Montanhã", None, "239.1.2.13", 5013, 506).decode().encode("latin-1")
+            .replace(b"t=0 0\r\n", b"t=0 0\r\na=charset:ISO-8859-1\r\n")),
+        sap(sdp("Rádio Montanhã", None, "239.1.2.14", 5014, 507).decode().encode("latin-1")),
+        sap(session("Picture", [("video", 5020, "239.1.2.15", "H264/90000"), ("audio", 5022, "239.1.2.15", "opus/48000/2")], xpid=508)),
+        sap(session("Sound", [("audio", 5024, "239.1.2.16", "opus/48000/2")], xpid=509)),
+        sap(session("Beside", [("audio", 5026, "239.1.2.16", "opus/48000/2")], xpid=509)),
+        sap(session("Sound", [("audio", 5024, "239.1.2.16", "opus/48000/2")], xpid=509)),
+        sap(session("-", [("audio", 5030, "239.1.2.17", "MP4A-LATM/48000/2")], info="By its line", xpid=510)),
+        sap(session("Apart", [("video", 5032, "239.1.2.18", "H264/90000"), ("audio", 5034, "239.1.2.19", "opus/48000/2")], xpid=511))]
 mac = bytes([0x01, 0x00, 0x5e, g[1] & 0x7f, g[2], g[3]])
 cc = 0
 with open(out, "wb") as f:

@@ -13,7 +13,7 @@ probe finds. How stages and a host work together is described in
 | `udp-ts` | IP into TS | `<group>:<port>` | the IPv4 multicast groups that carry a TS: plain, after RTP, or after a header of the sender (this takes two datagrams in a row with a header of the same length: a single one may be a piece of a TS file sent in pieces) |
 | `rtp-mpa` (plugin) | IP into TS | `<group>:<port>` | the groups with MPEG audio in RTP (payload type 14), or with AAC in RTP, as ADTS frames or as an LATM audio sync stream (with a dynamic payload type, and time stamps at the sampling frequency or at 90 kHz) |
 | `rtp-av` (plugin) | IP into TS | `<group>` | the groups with a port that carries H.264 or Opus in RTP, and what each of their ports is (see below) |
-| `sap` (plugin) | names only | - | session announcements (SAP with an SDP description) beside the streams of a sender of radio feeds, each naming a stream by its PID (`a=X-PID:`), group and port. Nothing is unpacked: the probe passes the name to the host (`DECAP_FOUND_NAME`), the host gives it to the sub-mux of that stream and passes it to the stage that makes it (`info()`, `"name"`), and `rtp-mpa` names the service of its TS with it |
+| `sap` (plugin) | names only | - | session announcements (SAP with an SDP description) beside the streams of a sender of radio feeds, each naming a stream by its PID (`a=X-PID:`), group and port (see below). Nothing is unpacked: the probe passes the name to the host (`DECAP_FOUND_NAME`), the host gives it to the sub-mux of that stream and passes it to the stage that makes it (`info()`, `"name"`), and `rtp-mpa` and `rtp-av` name the service of their TS with it |
 | `t2mi` (plugin) | TS into GS | `pid=<n>` | the PIDs with T2-MI packets; each frame belongs to the stream of its PLP (with one PLP, to the single stream, as its MATYPE says) |
 | `pid-ts` (plugin) | TS into TS | `pid=<n>[;biss=<key>]` | the PIDs whose payload is another TS, 256 of its packets in a row; `biss` descrambles the PID first (see below) |
 | `dab-edi` (plugin) | IP into TS | `<group>:<port>` | the groups with a DAB ensemble (EDI), with its label and services |
@@ -204,6 +204,27 @@ What libdvbdab logs, its errors and warnings, goes to the log of the host.
 The DAB stages take their counters from libdvbdab
 (`dvbdab_streamer_get_stats()`, 2.5.0 or later; without it they have no
 `stats()`).
+
+## Announcements: names for streams
+
+The label `sap` tells for a stream is the session name of the description
+(`s=`) and its information line (`i=`), "First · Radio One", or one of them
+where the other is missing or the same. A session name of `-` means
+that the session has no name (RFC 8866, 5.3).
+
+A description is written in UTF-8 unless it names another character set
+(`a=charset`, RFC 8866, 6.10). ISO-8859-1 is the one `sap` converts. In
+all other cases a `?` replaces each byte that is not UTF-8, as the announcement
+does not say which character it was meant to be.
+
+A session names
+
+- the stream that is its only audio or its only video, at its group and port
+  (`pid=1001 229.0.0.1:10001`);
+- its group without a port (`pid=1001 229.0.0.1`), when it has a video, audio
+  in Opus or several streams: `rtp-av` takes such a session by its group. All
+  its streams have to be at that group and in the same PID. Of several
+  sessions at one group, the one announced first names it.
 
 ## H.264 and Opus in RTP
 
