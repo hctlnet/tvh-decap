@@ -162,11 +162,15 @@ ok "stats: ... and udp-ts what came of its group" "$(counted udp-ts $T/groups-ba
 # mpe: a probe decodes the MPE of 256 PIDs at most, whatever the TS starts sections in
 python3 test/mkmpe.py $T/pids.ts 100-399 239.1.2.3 1234 2
 ok "mpe: the probe takes 256 PIDs at most" "$($B/decap-run --probe $T/pids.ts 2>/dev/null | grep -c "^mpe pid=")" "256"
-# DAB: what libdvbdab logs reaches the log of the host (here: broken EDI PF packets)
+# DAB: what libdvbdab logs reaches the log of the host (here: an EDI frame, an AF packet with
+# the TAGs *ptr and deti, whose FIC is all zeros: the CRC of its three blocks is wrong)
 if [ -e $B/plugins/dab.so ]; then
-  python3 test/mkmpe.py $T/pf.ts 500 239.1.2.3 1234 5 5046
-  ok "dab: the aac field is read wherever it is in the address" "$($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=latm;x=1" > /dev/null 2>&1; echo rc=$?) / $($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=xyz" > /dev/null 2>&1; echo rc=$?)" "rc=0 / rc=2"
-  ok "dab: what the library logs goes to the host" "$($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi 239.1.2.3:1234 2>&1 >/dev/null | grep -c "^log warning: dvbdab STREAM: PF header parse failed")" "5"
+  python3 test/mkmpe.py $T/fic.ts 500 239.1.2.3 1234 1 "$(python3 -c "
+deti = bytes.fromhex('4000ff400000') + bytes(96)
+tags = b'*ptr' + (64).to_bytes(4, 'big') + b'DETI' + bytes(4) + b'deti' + (8 * len(deti)).to_bytes(4, 'big') + deti
+print((b'AF' + len(tags).to_bytes(4, 'big') + bytes([0, 1, 0x10]) + b'T' + tags).hex())")"
+  ok "dab: the aac field is read wherever it is in the address" "$($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=latm;x=1" > /dev/null 2>&1; echo rc=$?) / $($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=xyz" > /dev/null 2>&1; echo rc=$?)" "rc=0 / rc=2"
+  ok "dab: what the library logs goes to the host" "$($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi 239.1.2.3:1234 2>&1 >/dev/null | grep -c "^log warning: dvbdab FIC: FIB CRC fail")" "3"
 fi
 # rtp-mpa: a sender that starts again under its SSRC (the time stamps from 0): a discontinuity at the next PCR
 python3 test/mkrtp.py $T/rtp.ts 500 239.1.2.4 5004 100 50
