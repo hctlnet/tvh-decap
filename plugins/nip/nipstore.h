@@ -25,22 +25,31 @@
 
 /*
  * The large files of a slow carousel, kept for all receivers of the plugin
- * in the process. The content guide of a DVB-NIP stream is one file of some
- * megabytes that comes once in a round of its carousel, and a round takes
- * longer than a service may be open: what one receiver got of it the next
- * one goes on with, and a file that is whole is there for every service of
- * the stream at once.
+ * in the process. The content guide of a DVB-NIP stream is a file of some
+ * megabytes, or a directory of files, that comes once in a round of its
+ * carousel, and a round takes longer than a service may be open: what one
+ * receiver got of it the next one goes on with, and a file that is whole is
+ * there for every service of the stream at once.
  *
  * A file is told by its address, the MD5 its file table gives (when it gives
- * one) and its length. A few files at most, each bounded; the one used
- * longest ago makes room.
+ * one) and its length. Each file is bounded, and so are all of them
+ * together. The one used longest ago makes room, but only when nothing has
+ * asked for it for a while. Otherwise files that are collected at the same
+ * time would throw each other out, and none of them would ever be whole.
  */
 
-#define NIP_STORE_FILE  (16u << 20)     /* a file at most */
+#define NIP_STORE_FILE  (16u << 20)     /* a file at most ... */
+#define NIP_STORE_BYTES (64u << 20)     /* ... and all of them */
+#define NIP_STORE_FILES 256
+#define NIP_STORE_IDLE  4096            /* a file may make room when nothing asked for it during this many
+                                         * requests to the store */
 
 /* a piece of a file: n bytes at off; symbol the bytes of every piece but
  * the last. 1: the file is whole (with it, or was), 0: not yet, -1: it does
- * not fit, or there is no room */
+ * not fit, or there is no room at the moment. A sender may exchange a file
+ * for another one of the same length without saying so: when a piece differs
+ * from the one that came for its place before, or when pieces of another size
+ * keep coming, the file is collected from the start */
 int nip_store_piece ( const char *url, const char *md5, uint64_t length, uint32_t symbol,
                       uint64_t off, const uint8_t *d, size_t n );
 
@@ -52,5 +61,9 @@ int nip_store_read ( const char *url, const char *md5, uint64_t length,
 
 /* how much of a file is there, in a thousandth; -1: nothing */
 int nip_store_have ( const char *url, const char *md5, uint64_t length );
+
+/* drops a file that is whole but of no use, for example because it has parts
+ * of two editions. The next piece starts it again */
+void nip_store_drop ( const char *url, const char *md5, uint64_t length );
 
 #endif /* NIP_STORE_H */
