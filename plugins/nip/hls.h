@@ -30,8 +30,8 @@
  */
 
 #define HLS_URL       512
-#define HLS_VARIANTS  8
-#define HLS_AUDIOS    8
+#define HLS_VARIANTS  16              /* if there are more, those with the highest rates are kept */
+#define HLS_AUDIOS    24
 #define HLS_SEGMENTS  64
 
 typedef struct hls_variant {

@@ -180,7 +180,10 @@ hls_master ( const char *txt, size_t n, const char *url, hls_master_t *m )
   const char *end = txt + n;
   char line[2048];
   char v[HLS_URL];
-  hls_variant_t *var = NULL;
+  hls_variant_t var;
+  int have = 0;
+  int low;
+  int i;
   hls_audio_t *a;
 
   memset(m, 0, sizeof(*m));
@@ -195,22 +198,28 @@ hls_master ( const char *txt, size_t n, const char *url, hls_master_t *m )
       hls_attr(line, "LANGUAGE", a->lang, sizeof(a->lang));
       a->dflt = hls_attr(line, "DEFAULT", v, sizeof(v)) && !strcmp(v, "YES");
     } else if (!strncmp(line, "#EXT-X-STREAM-INF:", 18)) {
-      var = NULL;
-      if (m->nvariants == HLS_VARIANTS)
-        continue;
-      var = &m->variant[m->nvariants];
-      memset(var, 0, sizeof(*var));
+      have = 1;
+      memset(&var, 0, sizeof(var));
       if (hls_attr(line, "BANDWIDTH", v, sizeof(v)))
-        var->bandwidth = (uint32_t)strtoul(v, NULL, 10);
+        var.bandwidth = (uint32_t)strtoul(v, NULL, 10);
       if (hls_attr(line, "RESOLUTION", v, sizeof(v)))
-        sscanf(v, "%dx%d", &var->width, &var->height);
-      hls_attr(line, "AUDIO", var->audio, sizeof(var->audio));
-      hls_attr(line, "CODECS", var->codecs, sizeof(var->codecs));
-    } else if (line[0] != '#' && line[0] != '\0' && var != NULL) {
+        sscanf(v, "%dx%d", &var.width, &var.height);
+      hls_attr(line, "AUDIO", var.audio, sizeof(var.audio));
+      hls_attr(line, "CODECS", var.codecs, sizeof(var.codecs));
+    } else if (line[0] != '#' && line[0] != '\0' && have) {
       /* the address of the variant: the line after its tag */
-      hls_resolve(url, line, var->url, sizeof(var->url));
-      m->nvariants++;
-      var = NULL;
+      hls_resolve(url, line, var.url, sizeof(var.url));
+      have = 0;
+      if (m->nvariants < HLS_VARIANTS) {
+        m->variant[m->nvariants++] = var;
+        continue;
+      }
+      /* (more than there is room for: the one with the lowest rate goes) */
+      for (i = 1, low = 0; i < HLS_VARIANTS; i++)
+        if (m->variant[i].bandwidth < m->variant[low].bandwidth)
+          low = i;
+      if (m->variant[low].bandwidth < var.bandwidth)
+        m->variant[low] = var;
     }
   }
 }

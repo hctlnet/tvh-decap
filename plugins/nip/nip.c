@@ -39,8 +39,8 @@
 
 #define NIP_SESSIONS     64               /* media sessions of a stream */
 #define NIP_SERVICES     256              /* entries of the service lists */
-#define NIP_MASTERS      32               /* presentations of a stream */
-#define NIP_SESSION_MEDIA 6               /* media playlists of a session (besides them: the
+#define NIP_MASTERS      64               /* presentations of a stream */
+#define NIP_SESSION_MEDIA (HLS_VARIANTS + 8)      /* media playlists of a session (besides them: the
                                            * representations of DASH) */
 #define NIP_PENDING      40               /* segments held until their turn ... */
 #define NIP_PENDING_BYTES (256u << 20)    /* ... and their bytes at most */
@@ -52,8 +52,8 @@
 #define NIP_GUIDES       4                /* documents of a content guide */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
-#define NIP_RETAKES      8                /* times a variant of a higher rate takes the place of the one
-                                           * taken, before the service starts */
+#define NIP_RETAKES      HLS_VARIANTS     /* times a variant of a higher rate takes the place of the one
+                                           * taken, before the service starts: once for each of them */
 #define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
