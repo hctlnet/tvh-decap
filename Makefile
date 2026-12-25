@@ -128,12 +128,18 @@ $(BUILD)/rtp-av: test/rtp-av.c $(wildcard plugins/rtp-av/*.[ch]) $(BUILD)/libtvh
 	$(CC) $(OPT) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc -Iplugins/rtp-av -o $@ $< \
 		plugins/rtp-av/rtp_av.c plugins/rtp-av/rav_clock.c $(BUILD)/libtvhdecap.a -lm
 
-check: all refs $(BUILD)/iq-source $(BUILD)/gs-plain $(BUILD)/rtp-av $(UNITS:%=$(BUILD)/%)
+# parts of nip for which a whole test stream would take too long
+$(BUILD)/nip-parts: test/nip-parts.c $(wildcard plugins/nip/*.[ch]) $(BUILD)/libtvhdecap.a
+	$(CC) $(OPT) -std=gnu11 -Wall -Wextra -Werror -Iinclude -Isrc -Iplugins/nip -o $@ $< \
+		plugins/nip/hls.c plugins/nip/mp4.c plugins/nip/nipstore.c $(BUILD)/libtvhdecap.a -pthread
+
+check: all refs $(BUILD)/iq-source $(BUILD)/gs-plain $(BUILD)/rtp-av $(BUILD)/nip-parts $(UNITS:%=$(BUILD)/%)
 	test/run.sh $(BUILD) $(CASES)
 	test/plugins.sh $(BUILD)
 	$(BUILD)/iq-source
 	$(BUILD)/gs-plain
 	$(BUILD)/rtp-av
+	$(BUILD)/nip-parts
 	for t in $(UNITS); do $(BUILD)/$$t || exit 1; done
 
 # The library, its two headers, a pkg-config file, the plugins and decap-run

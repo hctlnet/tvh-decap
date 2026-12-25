@@ -254,7 +254,13 @@ section); that a segment is missing, the playlist tells.
 
 `plugins/nip` needs zlib (for a FLUTE content encoding) and nothing else. Its
 parts stand on their own: `flute.c` the receiver, `hls.c` the playlists,
-`dash.c` the MPD,
-`mp4.c` the fragments, `guide.c` TV-Anytime and the EIT, `nipstore.c` the
-files kept for all receivers. `test/mknip.py` makes a small stream of all of
-that for the tests.
+`dash.c` the MPD, `mp4.c` the fragments, `guide.c` TV-Anytime and the EIT,
+`nipstore.c` the files kept for all receivers.
+
+For the tests, `test/mknip.py` makes a small stream of all of that and
+`test/mknipcase.py` streams with one irregularity each: a sender that starts
+anew in the middle, an empty playlist, segments that are encrypted for a
+while, a guide in many documents. Both are built from `test/niplib.py`, which
+sends files by FLUTE and makes TS segments and MP4 fragments.
+`test/nip-parts.c` checks the reader of the fragments, the file store and the
+playlists by themselves.
