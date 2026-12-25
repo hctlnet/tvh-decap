@@ -24,6 +24,10 @@
 
 #define FOURCC(a, b, c, d) (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
 
+/* how many bytes the parameter sets of a track may have. They usually have a
+ * few hundred, and go out before every picture that decoding can start at */
+#define MP4_PS_MAX 16384
+
 static uint32_t rd32 ( const uint8_t *p ) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 static uint32_t rd16 ( const uint8_t *p ) { return ((uint32_t)p[0] << 8) | p[1]; }
 static uint64_t rd64 ( const uint8_t *p ) { return ((uint64_t)rd32(p) << 32) | rd32(p + 4); }
@@ -72,13 +76,16 @@ mp4_find ( const uint8_t *d, size_t n, uint32_t want, const uint8_t **body, size
   return 0;
 }
 
-/* parameter sets behind start codes are added to those of the track */
+/* adds a parameter set to those of the track, behind a start code; 0 when
+ * that is more than a track may have */
 static int
 mp4_ps_add ( mp4_track_t *t, const uint8_t *nal, size_t n )
 {
-  uint8_t *b = realloc(t->ps, t->ps_len + 4 + n);
+  uint8_t *b;
 
-  if (b == NULL)
+  if (n == 0)
+    return 1;
+  if (t->ps_len + 4 + n > MP4_PS_MAX || (b = realloc(t->ps, t->ps_len + 4 + n)) == NULL)
     return 0;
   t->ps = b;
   memcpy(b + t->ps_len, "\0\0\0\1", 4);
@@ -109,9 +116,8 @@ mp4_avcc ( mp4_track_t *t, const uint8_t *d, size_t n )
         return;
       l = rd16(d + o);
       o += 2;
-      if (l > n - o)
+      if (l > n - o || !mp4_ps_add(t, d + o, l))
         return;
-      mp4_ps_add(t, d + o, l);
       o += l;
     }
   }
@@ -141,9 +147,8 @@ mp4_hvcc ( mp4_track_t *t, const uint8_t *d, size_t n )
         return;
       l = rd16(d + o);
       o += 2;
-      if (l > n - o)
+      if (l > n - o || !mp4_ps_add(t, d + o, l))
         return;
-      mp4_ps_add(t, d + o, l);
       o += l;
     }
   }
@@ -212,17 +217,13 @@ mp4_esds ( mp4_track_t *t, const uint8_t *d, size_t n )
   t->codec = MP4_AAC;
 }
 
+/* a sample entry: what its type says of the samples */
 static void
-mp4_stsd ( mp4_track_t *t, const uint8_t *d, size_t n )
+mp4_entry ( mp4_track_t *t, uint32_t type, const uint8_t *e, size_t el )
 {
-  uint32_t type;
-  const uint8_t *e;
   const uint8_t *b;
-  size_t el;
   size_t bl;
 
-  if (n < 8 || rd32(d + 4) == 0 || !mp4_box(d + 8, n - 8, &type, &e, &el))
-    return;
   if (type == FOURCC('a', 'v', 'c', '1') || type == FOURCC('a', 'v', 'c', '3') ||
       type == FOURCC('h', 'v', 'c', '1') || type == FOURCC('h', 'e', 'v', '1')) {
     if (el < 78)
@@ -239,45 +240,187 @@ mp4_stsd ( mp4_track_t *t, const uint8_t *d, size_t n )
   }
 }
 
-int
-mp4_init ( const uint8_t *d, size_t n, mp4_track_t *t )
+/* the sample entries of a track (stsd): the first one that is known is
+ * taken. A track may have several of them, for example one for its clear and
+ * one for its encrypted samples, and a fragment says which one it uses */
+static void
+mp4_stsd ( mp4_track_t *t, const uint8_t *d, size_t n )
 {
-  const uint8_t *moov;
-  const uint8_t *trak;
+  const uint8_t *p;
+  const uint8_t *e;
+  size_t left;
+  size_t l;
+  size_t el;
+  uint32_t type;
+  uint32_t count = 0;
+
+  if (n < 8 || rd32(d + 4) == 0)
+    return;
+  p = d + 8;
+  left = n - 8;
+  while ((l = mp4_box(p, left, &type, &e, &el)) != 0) {
+    p += l;
+    left -= l;
+    count++;
+    if (t->codec != 0)
+      continue;
+    mp4_entry(t, type, e, el);
+    if (t->codec != 0) {
+      t->entry = count;
+    } else {
+      free(t->ps);
+      t->ps = NULL;
+      t->ps_len = 0;
+    }
+  }
+  if (count == 1)
+    t->entry = 0;
+}
+
+/* the edit list of a track (elst), as far as the files of a stream use one.
+ * It says how much of the media is left out at the start: the delay that
+ * reordered pictures add to the composition times, or what an audio encoder
+ * puts before the first sound. An empty edit (in the timescale of the movie)
+ * says how much later than the presentation the track begins */
+static void
+mp4_elst ( mp4_track_t *t, const uint8_t *d, size_t n, uint32_t movie )
+{
+  const int v1 = n > 0 && d[0] == 1;
+  const size_t each = v1 ? 20 : 12;
+  uint64_t shift = 0;
+  uint64_t duration;
+  int64_t at;
+  uint32_t count;
+  size_t o = 8;
+
+  if (n < 8)
+    return;
+  for (count = rd32(d + 4); count > 0 && o + each <= n; count--, o += each) {
+    duration = v1 ? rd64(d + o) : rd32(d + o);
+    at = v1 ? (int64_t)rd64(d + o + 8) : (int64_t)(int32_t)rd32(d + o + 4);
+    if (at != -1) {
+      if (at > 0)
+        shift += (uint64_t)at;
+      break;
+    }
+    if (movie != 0)
+      shift -= duration / movie * t->timescale + duration % movie * t->timescale / movie;
+  }
+  t->shift = (int64_t)shift;
+}
+
+/* a track of the file (trak). Returns whether it is video or audio
+ * (MP4_VIDEO, MP4_AUDIO; 0 something else). If it is one that is known, its
+ * codec is set */
+static int
+mp4_trak ( mp4_track_t *t, const uint8_t *trak, size_t tl, uint32_t movie )
+{
+  const uint8_t *mdia;
   const uint8_t *b;
   const uint8_t *c;
   size_t ml;
-  size_t tl;
   size_t bl;
   size_t cl;
+  uint32_t handler = 0;
 
   memset(t, 0, sizeof(*t));
-  if (!mp4_find(d, n, FOURCC('m', 'o', 'o', 'v'), &moov, &ml) ||
-      !mp4_find(moov, ml, FOURCC('t', 'r', 'a', 'k'), &trak, &tl))
-    return 0;
   if (mp4_find(trak, tl, FOURCC('t', 'k', 'h', 'd'), &b, &bl) && bl >= 24)
     t->id = rd32(b + (b[0] == 1 ? 20 : 12));
-  if (!mp4_find(trak, tl, FOURCC('m', 'd', 'i', 'a'), &b, &bl))
+  if (!mp4_find(trak, tl, FOURCC('m', 'd', 'i', 'a'), &mdia, &ml))
     return 0;
-  if (mp4_find(b, bl, FOURCC('m', 'd', 'h', 'd'), &c, &cl) && cl >= 24)
-    t->timescale = rd32(c + (c[0] == 1 ? 20 : 12));
-  if (!mp4_find(b, bl, FOURCC('m', 'i', 'n', 'f'), &c, &cl) ||
-      !mp4_find(c, cl, FOURCC('s', 't', 'b', 'l'), &b, &bl) ||
-      !mp4_find(b, bl, FOURCC('s', 't', 's', 'd'), &c, &cl))
-    return 0;
-  mp4_stsd(t, c, cl);
-  /* what its fragments take when they do not say */
-  if (mp4_find(moov, ml, FOURCC('m', 'v', 'e', 'x'), &b, &bl) &&
-      mp4_find(b, bl, FOURCC('t', 'r', 'e', 'x'), &c, &cl) && cl >= 24) {
-    t->def_duration = rd32(c + 12);
-    t->def_size = rd32(c + 16);
-    t->def_flags = rd32(c + 20);
+  if (mp4_find(mdia, ml, FOURCC('m', 'd', 'h', 'd'), &b, &bl) && bl >= 24)
+    t->timescale = rd32(b + (b[0] == 1 ? 20 : 12));
+  if (mp4_find(mdia, ml, FOURCC('h', 'd', 'l', 'r'), &b, &bl) && bl >= 12)
+    handler = rd32(b + 8);
+  if (t->timescale != 0 && mp4_find(mdia, ml, FOURCC('m', 'i', 'n', 'f'), &b, &bl) &&
+      mp4_find(b, bl, FOURCC('s', 't', 'b', 'l'), &c, &cl) &&
+      mp4_find(c, cl, FOURCC('s', 't', 's', 'd'), &b, &bl))
+    mp4_stsd(t, b, bl);
+  if (mp4_find(trak, tl, FOURCC('e', 'd', 't', 's'), &b, &bl) &&
+      mp4_find(b, bl, FOURCC('e', 'l', 's', 't'), &c, &cl))
+    mp4_elst(t, c, cl, movie);
+  if (t->codec != 0)
+    return t->codec == MP4_AAC ? MP4_AUDIO : MP4_VIDEO;
+  return handler == FOURCC('v', 'i', 'd', 'e') ? MP4_VIDEO :
+         handler == FOURCC('s', 'o', 'u', 'n') ? MP4_AUDIO : 0;
+}
+
+/* the defaults for the fragments of a track (trex) */
+static void
+mp4_trex ( mp4_track_t *t, const uint8_t *moov, size_t ml )
+{
+  const uint8_t *mvex;
+  const uint8_t *p;
+  const uint8_t *b;
+  size_t vl;
+  size_t bl;
+  size_t l;
+  uint32_t type;
+
+  if (!mp4_find(moov, ml, FOURCC('m', 'v', 'e', 'x'), &mvex, &vl))
+    return;
+  p = mvex;
+  while ((l = mp4_box(p, vl - (size_t)(p - mvex), &type, &b, &bl)) != 0) {
+    p += l;
+    if (type != FOURCC('t', 'r', 'e', 'x') || bl < 24 || !(t->alone || rd32(b + 4) == t->id))
+      continue;
+    t->def_entry = rd32(b + 8);
+    t->def_duration = rd32(b + 12);
+    t->def_size = rd32(b + 16);
+    t->def_flags = rd32(b + 20);
+    return;
   }
-  if (t->codec == 0 || t->timescale == 0) {
-    mp4_track_clear(t);
+}
+
+int
+mp4_init ( const uint8_t *d, size_t n, mp4_track_t t[2] )
+{
+  mp4_track_t one;
+  const uint8_t *moov;
+  const uint8_t *p;
+  const uint8_t *b;
+  size_t ml;
+  size_t bl;
+  size_t l;
+  uint32_t type;
+  uint32_t movie = 0;
+  int tracks = 0;
+  int has = 0;
+  int unknown = 0;
+  int kind;
+  int i;
+
+  memset(t, 0, 2 * sizeof(*t));
+  if (!mp4_find(d, n, FOURCC('m', 'o', 'o', 'v'), &moov, &ml))
     return 0;
+  if (mp4_find(moov, ml, FOURCC('m', 'v', 'h', 'd'), &b, &bl) && bl >= 24)
+    movie = rd32(b + (b[0] == 1 ? 20 : 12));
+  p = moov;
+  while ((l = mp4_box(p, ml - (size_t)(p - moov), &type, &b, &bl)) != 0) {
+    p += l;
+    if (type != FOURCC('t', 'r', 'a', 'k'))
+      continue;
+    tracks++;
+    kind = mp4_trak(&one, b, bl, movie);
+    if (one.codec != 0 && !(has & kind)) {
+      t[kind == MP4_AUDIO] = one;
+      has |= kind;
+      continue;
+    }
+    if (one.codec == 0)
+      unknown |= kind;
+    mp4_track_clear(&one);
   }
-  return 1;
+  for (i = 0; i < 2; i++)
+    if (t[i].codec != 0) {
+      t[i].alone = tracks == 1;
+      mp4_trex(&t[i], moov, ml);
+    }
+  if ((unknown & MP4_VIDEO) && !(has & MP4_VIDEO))
+    has |= MP4_VIDEO_UNKNOWN;
+  if ((unknown & MP4_AUDIO) && !(has & MP4_AUDIO))
+    has |= MP4_AUDIO_UNKNOWN;
+  return has;
 }
 
 void
@@ -287,115 +430,253 @@ mp4_track_clear ( mp4_track_t *t )
   memset(t, 0, sizeof(*t));
 }
 
-/* the samples of one fragment: moof at d (its whole box, mlen bytes), the
- * data they point into is the segment seg[0..n) */
+/* the samples of a segment while they are read */
+typedef struct mp4_read {
+  const uint8_t     *seg;       /* the segment, n bytes */
+  size_t             n;
+  uint64_t           room;      /* the bytes of it samples may still take */
+  const mp4_track_t *t;
+  mp4_sample_cb_t    cb;
+  void              *opaque;
+  int                count;     /* samples passed on so far */
+  int                end;       /* nothing more is read of this segment */
+} mp4_read_t;
+
+/* a run of samples (trun) */
+typedef struct mp4_run {
+  uint32_t       flags;
+  int            v1;            /* its composition offsets have a sign */
+  uint32_t       samples;       /* no more than it has entries for */
+  int32_t        offset;        /* where its data start, from the base (flag 0x000001) */
+  uint32_t       first;         /* the flags of its first sample (flag 0x000004) */
+  const uint8_t *p;             /* its entries for the samples ... */
+  size_t         each;          /* ... and the bytes of each entry */
+} mp4_run_t;
+
+#define MP4_NOWHERE UINT64_MAX  /* the start of data whose place is not known */
+
 static int
-mp4_moof ( const uint8_t *seg, size_t n, const uint8_t *moof_box, const uint8_t *moof, size_t ml,
-           const mp4_track_t *t, mp4_sample_cb_t cb, void *opaque )
+mp4_run ( const uint8_t *b, size_t n, mp4_run_t *r )
 {
+  size_t o = 8;
+  uint32_t f;
+
+  if (n < 8)
+    return 0;
+  memset(r, 0, sizeof(*r));
+  r->flags = f = rd32(b) & 0xffffff;
+  r->v1 = b[0] == 1;
+  r->samples = rd32(b + 4);
+  if (f & 0x000001) { if (o + 4 > n) return 0; r->offset = (int32_t)rd32(b + o); o += 4; }
+  if (f & 0x000004) { if (o + 4 > n) return 0; r->first = rd32(b + o); o += 4; }
+  r->p = b + o;
+  /* (four bytes each for the duration, the size, the flags and the
+   * composition offset, as far as it has them) */
+  for (f = (f >> 8) & 0x0f; f != 0; f &= f - 1)
+    r->each += 4;
+  if (r->each != 0 && r->samples > (n - o) / r->each)
+    r->samples = (uint32_t)((n - o) / r->each);
+  return 1;
+}
+
+/* the bytes of all samples of a run (size: of each, if the run does not say) */
+static uint64_t
+mp4_run_size ( const mp4_run_t *r, uint32_t size )
+{
+  const size_t at = r->flags & 0x000100 ? 4 : 0;        /* behind the duration */
+  uint64_t sum = 0;
+  uint32_t i;
+
+  if (!(r->flags & 0x000200))
+    return (uint64_t)r->samples * size;
+  for (i = 0; i < r->samples; i++)
+    sum += rd32(r->p + i * r->each + at);
+  return sum;
+}
+
+/* what a fragment says for all of its runs */
+typedef struct mp4_frag {
+  uint64_t base;                /* where the offsets of its runs count from */
+  uint32_t duration;
+  uint32_t size;
+  int      sized;               /* whether size is known */
+  uint32_t flags;
+} mp4_frag_t;
+
+/* the head of a fragment (tfhd); moof: where the box around it starts, end:
+ * where the data of the fragment before it ended. Returns 1 when it
+ * belongs to the track that is read, 0 when it belongs to another one, -1
+ * when it is broken */
+static int
+mp4_tfhd ( const mp4_read_t *rd, const uint8_t *traf, size_t tl, uint64_t moof, uint64_t end, mp4_frag_t *f )
+{
+  const mp4_track_t *t = rd->t;
+  const uint8_t *b;
+  size_t bl;
+  size_t o = 8;
+  uint32_t flags;
+  uint32_t entry = t->def_entry;
+  int mine = t->alone;
+
+  f->base = end;
+  f->duration = t->def_duration;
+  f->size = t->def_size;
+  f->flags = t->def_flags;
+  if (mp4_find(traf, tl, FOURCC('t', 'f', 'h', 'd'), &b, &bl) && bl >= 8) {
+    flags = rd32(b) & 0xffffff;
+    mine = mine || rd32(b + 4) == t->id;
+    if (!mine)
+      f->size = 0;              /* (the default of another track is not kept) */
+    f->sized = mine;
+    if (flags & 0x020000)
+      f->base = moof;
+    if (flags & 0x000001) { if (o + 8 > bl) return -1; f->base = rd64(b + o); o += 8; }
+    if (flags & 0x000002) { if (o + 4 > bl) return -1; entry = rd32(b + o); o += 4; }
+    if (flags & 0x000008) { if (o + 4 > bl) return -1; f->duration = rd32(b + o); o += 4; }
+    if (flags & 0x000010) { if (o + 4 > bl) return -1; f->size = rd32(b + o); f->sized = 1; o += 4; }
+    if (flags & 0x000020) { if (o + 4 > bl) return -1; f->flags = rd32(b + o); }
+  } else {
+    f->sized = mine;
+  }
+  /* (a fragment of another sample entry than the one that was read has other
+   * parameters or is encrypted, so it is of no use here) */
+  return mine && (t->entry == 0 || entry == 0 || entry == t->entry);
+}
+
+/* the samples of a run of the track, which start at *next in the segment and
+ * are decoded from *dts on. Both are moved on to what follows the run.
+ * Returns 0 when nothing more of the fragment can be read */
+static int
+mp4_samples ( mp4_read_t *rd, const mp4_run_t *r, const mp4_frag_t *f, uint64_t *next, uint64_t *dts )
+{
+  mp4_sample_t s;
+  const uint8_t *p;
+  uint32_t duration;
+  uint32_t flags;
+  uint32_t i;
+
+  /* (samples without a size, neither their own nor a default one, hold
+   * nothing of the segment, and there may be any number of them) */
+  if (!(r->flags & 0x000200) && f->size == 0)
+    return 1;
+  for (i = 0; i < r->samples; i++) {
+    p = r->p + i * r->each;
+    duration = f->duration;
+    flags = i == 0 && (r->flags & 0x000004) ? r->first : f->flags;
+    s.size = f->size;
+    s.cto = 0;
+    if (r->flags & 0x000100) { duration = rd32(p); p += 4; }
+    if (r->flags & 0x000200) { s.size = rd32(p); p += 4; }
+    if (r->flags & 0x000400) { flags = rd32(p); p += 4; }
+    if (r->flags & 0x000800)
+      s.cto = r->v1 ? (int64_t)(int32_t)rd32(p) : (int64_t)rd32(p);
+    if (*next > rd->n || s.size > rd->n - *next)
+      return 0;                 /* beyond the segment */
+    if (s.size > rd->room) {
+      rd->end = 1;              /* (its bytes were in another sample before) */
+      return 0;
+    }
+    rd->room -= s.size;
+    s.dts = *dts;
+    s.data = rd->seg + *next;
+    /* (sample_is_non_sync_sample, and what it depends on) */
+    s.sync = !(flags & 0x00010000) && ((flags >> 24) & 3) != 1;
+    *next += s.size;
+    *dts += duration;
+    if (s.size == 0)
+      continue;
+    rd->count++;
+    if (rd->cb(rd->opaque, &s)) {
+      rd->end = 1;
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* a fragment (moof; its box starts at the offset at of the segment): the runs
+ * of the track that is read. If a track does not say where its data are, they
+ * follow those of the track before it */
+static void
+mp4_moof ( mp4_read_t *rd, uint64_t at, const uint8_t *moof, size_t ml )
+{
+  const uint8_t *q = moof;
+  const uint8_t *p;
   const uint8_t *traf;
   const uint8_t *b;
-  const uint8_t *p;
   size_t tl;
   size_t bl;
   size_t l;
   uint32_t type;
-  uint32_t flags;
-  uint32_t def_dur = t->def_duration;
-  uint32_t def_size = t->def_size;
-  uint32_t def_flags = t->def_flags;
-  uint64_t base = (uint64_t)(moof_box - seg);   /* default-base-is-moof, or none told */
-  uint64_t dts = 0;
-  uint64_t off;
-  uint64_t next;
-  size_t o;
-  int count = 0;
+  uint64_t end = at;
+  uint64_t dts;
+  mp4_frag_t f;
+  mp4_run_t r;
+  int mine;
 
-  if (!mp4_find(moof, ml, FOURCC('t', 'r', 'a', 'f'), &traf, &tl))
-    return 0;
-  if (mp4_find(traf, tl, FOURCC('t', 'f', 'h', 'd'), &b, &bl) && bl >= 8) {
-    flags = rd32(b) & 0xffffff;
-    o = 8;
-    if (flags & 0x000001) { if (o + 8 > bl) return 0; base = rd64(b + o); o += 8; }
-    if (flags & 0x000002) o += 4;
-    if (flags & 0x000008) { if (o + 4 > bl) return 0; def_dur = rd32(b + o); o += 4; }
-    if (flags & 0x000010) { if (o + 4 > bl) return 0; def_size = rd32(b + o); o += 4; }
-    if (flags & 0x000020) { if (o + 4 > bl) return 0; def_flags = rd32(b + o); }
-  }
-  if (mp4_find(traf, tl, FOURCC('t', 'f', 'd', 't'), &b, &bl) && bl >= 8)
-    dts = b[0] == 1 && bl >= 12 ? rd64(b + 4) : rd32(b + 4);
-  /* every run of the fragment: one without a data offset begins where the
-   * one before it ended, the first at the base */
-  next = base;
-  p = traf;
-  while ((l = mp4_box(p, tl - (size_t)(p - traf), &type, &b, &bl)) != 0) {
-    p += l;
-    if (type != FOURCC('t', 'r', 'u', 'n') || bl < 8)
+  while (!rd->end && (l = mp4_box(q, ml - (size_t)(q - moof), &type, &traf, &tl)) != 0) {
+    q += l;
+    if (type != FOURCC('t', 'r', 'a', 'f'))
       continue;
-    {
-      const uint32_t tf = rd32(b) & 0xffffff;
-      const int v1 = b[0] == 1;
-      uint32_t samples = rd32(b + 4);
-      uint32_t first_flags = def_flags;
-      int have_first = 0;
-      uint32_t i;
-
-      /* (samples without a size, neither their own nor one by default:
-       * nothing of the segment is in them, and their count may be any) */
-      if (!(tf & 0x000200) && def_size == 0)
+    if ((mine = mp4_tfhd(rd, traf, tl, at, end, &f)) < 0)
+      return;
+    dts = 0;
+    if (mine && mp4_find(traf, tl, FOURCC('t', 'f', 'd', 't'), &b, &bl) && bl >= 8)
+      dts = b[0] == 1 && bl >= 12 ? rd64(b + 4) : rd32(b + 4);
+    /* every run of the fragment: one without a data offset begins where the
+     * one before it ended, the first at the base */
+    end = f.base;
+    p = traf;
+    while (!rd->end && (l = mp4_box(p, tl - (size_t)(p - traf), &type, &b, &bl)) != 0) {
+      p += l;
+      if (type != FOURCC('t', 'r', 'u', 'n'))
         continue;
-      o = 8;
-      off = next;
-      if (tf & 0x000001) { if (o + 4 > bl) return count; off = base + (uint64_t)(int64_t)(int32_t)rd32(b + o); o += 4; }
-      if (tf & 0x000004) { if (o + 4 > bl) return count; first_flags = rd32(b + o); have_first = 1; o += 4; }
-      for (i = 0; i < samples; i++) {
-        mp4_sample_t s;
-        uint32_t dur = def_dur;
-        uint32_t size = def_size;
-        uint32_t sf = i == 0 && have_first ? first_flags : def_flags;
-        int64_t cto = 0;
-
-        if (tf & 0x000100) { if (o + 4 > bl) return count; dur = rd32(b + o); o += 4; }
-        if (tf & 0x000200) { if (o + 4 > bl) return count; size = rd32(b + o); o += 4; }
-        if (tf & 0x000400) { if (o + 4 > bl) return count; sf = rd32(b + o); o += 4; }
-        if (tf & 0x000800) {
-          if (o + 4 > bl) return count;
-          cto = v1 ? (int64_t)(int32_t)rd32(b + o) : (int64_t)rd32(b + o);
-          o += 4;
-        }
-        if (off > n || size > n - off)
-          return count;         /* beyond the segment */
-        s.dts = dts;
-        s.cto = cto;
-        s.data = seg + off;
-        s.size = size;
-        /* (sample_is_non_sync_sample, and what it depends on) */
-        s.sync = !(sf & 0x00010000) && ((sf >> 24) & 3) != 1;
-        cb(opaque, &s);
-        count++;
-        off += size;
-        dts += dur;
-      }
-      next = off;
+      if (!mp4_run(b, bl, &r))
+        return;
+      if (r.flags & 0x000001)
+        end = f.base == MP4_NOWHERE ? MP4_NOWHERE : f.base + (uint64_t)(int64_t)r.offset;
+      if (end == MP4_NOWHERE)
+        continue;
+      if (!mine)
+        end = f.sized || (r.flags & 0x000200) ? end + mp4_run_size(&r, f.size) : MP4_NOWHERE;
+      else if (!mp4_samples(rd, &r, &f, &end, &dts))
+        return;
     }
   }
-  return count;
 }
 
 int
 mp4_fragments ( const uint8_t *d, size_t n, const mp4_track_t *t, mp4_sample_cb_t cb, void *opaque )
 {
+  mp4_read_t rd = { d, n, n, t, cb, opaque, 0, 0 };
   const uint8_t *p = d;
   const uint8_t *b;
   size_t bl;
   size_t l;
   uint32_t type;
-  int count = 0;
 
-  while ((l = mp4_box(p, n - (size_t)(p - d), &type, &b, &bl)) != 0) {
+  while (!rd.end && (l = mp4_box(p, n - (size_t)(p - d), &type, &b, &bl)) != 0) {
     if (type == FOURCC('m', 'o', 'o', 'f'))
-      count += mp4_moof(d, n, p, b, bl, t, cb, opaque);
+      mp4_moof(&rd, (uint64_t)(p - d), b, bl);
     p += l;
   }
-  return count;
+  return rd.count;
+}
+
+static int
+mp4_first ( void *opaque, const mp4_sample_t *s )
+{
+  *(uint64_t *)opaque = s->dts;
+  return 1;
+}
+
+int
+mp4_start ( const uint8_t *d, size_t n, const mp4_track_t *t, int64_t *at )
+{
+  uint64_t dts = 0;
+
+  if (t->timescale == 0 || mp4_fragments(d, n, t, mp4_first, &dts) == 0)
+    return 0;
+  *at = (int64_t)(dts - (uint64_t)t->shift);
+  return 1;
 }

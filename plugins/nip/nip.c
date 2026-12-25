@@ -69,6 +69,9 @@
 #define NIP_PID_AUDIO    0x0101
 #define NIP_TS_OFFSET    (10 * 90000ULL)  /* added to every time: room for the PCR below it */
 #define NIP_PCR_LEAD     63000            /* the PCR is that far before the decoding time (0.7 s) */
+#define NIP_GROWTH(len)  (4 * (uint64_t)(len) + (1u << 20))     /* the most bytes of transport stream that
+                                           * a segment of len bytes may become: every access unit takes at
+                                           * least one packet, and there are a few thousand of them */
 #define NIP_TABLES_EVERY 45000            /* PAT and PMT twice a second */
 
 /* what a file is taken for (the tag of flute_file_t) */
@@ -273,6 +276,7 @@ struct nip {
   uint32_t       pmt_said;      /* of what the last PMT said: its version changes with that */
   uint64_t       tables_at;     /* (90 kHz) when PAT and PMT went out last */
   int            tables_any;
+  int            cut;           /* the log says that a segment became too large */
   /* the service as its transport stream names it */
   int            have_ids;
   uint16_t       tsid;
@@ -1261,7 +1265,7 @@ typedef struct nip_collect {
   int    trk;
 } nip_collect_t;
 
-static void
+static int
 nip_sample ( void *opaque, const mp4_sample_t *sm )
 {
   const nip_collect_t *c = opaque;
@@ -1271,11 +1275,11 @@ nip_sample ( void *opaque, const mp4_sample_t *sm )
   int cap;
 
   if (n->nau == NIP_AUS)
-    return;
+    return 1;
   if (n->nau == n->aucap) {
     cap = n->aucap ? n->aucap * 2 : 512;
     if ((a = realloc(n->au, sizeof(*a) * (size_t)cap)) == NULL)
-      return;
+      return 1;
     n->au = a;
     n->aucap = cap;
   }
@@ -1286,6 +1290,7 @@ nip_sample ( void *opaque, const mp4_sample_t *sm )
   a->size = sm->size;
   a->trk = (uint8_t)c->trk;
   a->sync = (uint8_t)sm->sync;
+  return 0;
 }
 
 static int
@@ -1346,7 +1351,7 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   static const uint8_t aud264[] = { 0, 0, 0, 1, 0x09, 0xf0 };
   static const uint8_t aud265[] = { 0, 0, 0, 1, 0x46, 0x01, 0x50 };
   const int hevc = t->mp4.codec == MP4_HEVC;
-  const size_t need = (size_t)a->size + t->mp4.ps_len + 16 + (size_t)a->size / 2;
+  size_t need = sizeof(aud265) + t->mp4.ps_len;
   uint8_t *b;
   size_t o = 0;
   size_t i = 0;
@@ -1355,14 +1360,7 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   int own_ps = 0;
   int type;
 
-  if (need > n->aubuf_len) {
-    if ((b = realloc(n->aubuf, need)) == NULL)
-      return 0;
-    n->aubuf = b;
-    n->aubuf_len = need;
-  }
-  b = n->aubuf;
-  /* (does it bring its parameter sets?) */
+  /* (whether it has parameter sets of its own, and how long it becomes) */
   while (i + (size_t)t->mp4.nal_len < a->size) {
     for (l = 0, k = 0; k < t->mp4.nal_len; k++)
       l = (l << 8) | a->data[i + (size_t)k];
@@ -1372,8 +1370,16 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
     type = hevc ? (a->data[i] >> 1) & 0x3f : a->data[i] & 0x1f;
     if (hevc ? (type >= 32 && type <= 34) : type == 7)
       own_ps = 1;
+    need += 4 + l;
     i += l;
   }
+  if (need > n->aubuf_len) {
+    if ((b = realloc(n->aubuf, need + need / 2)) == NULL)
+      return 0;
+    n->aubuf = b;
+    n->aubuf_len = need + need / 2;
+  }
+  b = n->aubuf;
   memcpy(b, hevc ? aud265 : aud264, hevc ? sizeof(aud265) : sizeof(aud264));
   o = hevc ? sizeof(aud265) : sizeof(aud264);
   if (a->sync && !own_ps && t->mp4.ps_len) {
@@ -1387,8 +1393,6 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
     type = hevc ? (a->data[i] >> 1) & 0x3f : a->data[i] & 0x1f;
     /* (a delimiter of its own: ours is there) */
     if (!(hevc ? type == 35 : type == 9)) {
-      if (o + 4 + l > n->aubuf_len)
-        return 0;
       memcpy(b + o, "\0\0\0\1", 4);
       memcpy(b + o + 4, a->data + i, l);
       o += 4 + l;
@@ -1426,13 +1430,16 @@ nip_audio_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
 }
 
 /* a segment of the video rendition and the one of the audio rendition that
- * goes with it (NULL: none, or lost) as a piece of transport stream */
+ * goes with it (NULL: none, or lost; the same one when the variant has both
+ * in its segments) as a piece of transport stream */
 static void
 nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, size_t aulen )
 {
+  const uint64_t most = NIP_GROWTH(vlen + aulen) / 188;
   nip_collect_t c = { n, 0 };
   const nip_au_t *a;
   const nip_track_t *t;
+  uint64_t before;
   size_t l;
   int i;
 
@@ -1451,9 +1458,18 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
     n->have_ids = 1;
   }
   nip_sdt(n);
+  before = n->st.packets;
   for (i = 0; i < n->nau; i++) {
     a = &n->au[i];
     t = &n->trk[a->trk];
+    /* (no proper segment grows by that much) */
+    if (n->st.packets - before > most) {
+      if (!n->cut)
+        nip_log(n, 4, "nip: %s: a segment of %zu bytes became more than %llu packets: the rest of it is left out",
+                n->name[0] ? n->name : "service", vlen + aulen, (unsigned long long)most);
+      n->cut = 1;
+      break;
+    }
     if (!n->tables_any || ((a->dts - n->tables_at) & 0x1ffffffffULL) >= NIP_TABLES_EVERY) {
       nip_tables(n);
       n->tables_at = a->dts;
@@ -1950,6 +1966,7 @@ nip_emit_mp4 ( nip_t *n )
   int j;
   int k;
   int ja;
+  int with;
 
   /* (MP4 fragments say nothing without what their initialisation says) */
   if (!n->trk[0].have_init || (audio && !n->trk[1].have_init && !n->started))
@@ -1966,6 +1983,7 @@ nip_emit_mp4 ( nip_t *n )
         continue;
       n->st.lost++;
       nip_gone(n, sg->url);
+      nip_cc_gap(n);
       nip_done_add(n, sg->url);
       n->next_seq = sg->seq + 1;
       continue;
@@ -1989,10 +2007,14 @@ nip_emit_mp4 ( nip_t *n )
       } else if (audio && !nip_later_waits(n, md, i)) {
         return;
       }
-      if (audio && ja < 0)
+      if (audio && ja < 0) {
         n->st.lost++;
+        n->trk[1].pes.cc = (uint8_t)((n->trk[1].pes.cc + 1) & 15);
+      }
+      /* (its sound is in the other segment, or in this one) */
+      with = audio ? ja : n->trk[1].have_init ? j : -1;
       nip_segment_mp4(n, n->pending[j].data, n->pending[j].len,
-                      ja >= 0 ? n->pending[ja].data : NULL, ja >= 0 ? n->pending[ja].len : 0);
+                      with >= 0 ? n->pending[with].data : NULL, with >= 0 ? n->pending[with].len : 0);
       if (ja >= 0) {
         nip_done_add(n, n->pending[ja].url);
         nip_pending_drop(n, ja);
@@ -2816,6 +2838,51 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
   free(md);
 }
 
+/* makes a stream of the service what an initialisation segment says of it
+ * (t, whose parameter sets belong to the stream from then on; codec 0: none
+ * that is known) */
+static void
+nip_track_is ( nip_track_t *to, const mp4_track_t *t )
+{
+  mp4_track_clear(&to->mp4);
+  to->mp4 = *t;
+  to->have_init = t->codec != 0;
+  /* (receivers go by this ID, not by the type in the PMT) */
+  to->pes.stream_id = t->codec == MP4_AAC ? 0xc0 : 0xe0;
+}
+
+/* an initialisation segment: that of the variant (k 0) or of its audio
+ * rendition (k 1). That of a variant may have two tracks, the picture and the
+ * sound; the sound counts if the variant has no rendition of its own for it.
+ * If it has no picture that is known, the service is the sound alone */
+static void
+nip_init_read ( nip_t *n, int k, const char *location, const uint8_t *d, size_t len )
+{
+  mp4_track_t t[2];
+  const int has = mp4_init(d, len, t);
+  const int own = n->trk[1].url[0] != '\0';
+
+  if (k == 1) {
+    nip_track_is(&n->trk[1], &t[1]);
+    mp4_track_clear(&t[0]);
+  } else if (has & MP4_VIDEO) {
+    nip_track_is(&n->trk[0], &t[0]);
+    if (own)
+      mp4_track_clear(&t[1]);
+    else
+      nip_track_is(&n->trk[1], &t[1]);
+  } else {
+    nip_track_is(&n->trk[0], &t[1]);
+    if (!own)
+      nip_track_is(&n->trk[1], &t[0]);
+  }
+  if (!n->trk[k].have_init)
+    nip_log(n, 4, "nip: nothing known in the initialisation segment %s", location);
+  else if (k == 0 && (has & MP4_VIDEO_UNKNOWN))
+    nip_log(n, 4, "nip: %s: its picture is of a kind that is not known: the sound goes out alone",
+            n->name[0] ? n->name : "service");
+}
+
 static void
 nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len )
 {
@@ -2855,14 +2922,8 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
     break;
   case NIP_F_INIT:
   case NIP_F_INIT2:
-    {
-      nip_track_t *t = &n->trk[NIP_KIND(f->tag) == NIP_F_INIT2];
-      mp4_track_clear(&t->mp4);
-      t->have_init = mp4_init(data, len, &t->mp4);
-      if (!t->have_init)
-        nip_log(n, 4, "nip: nothing known in the initialisation segment %s", f->location);
-      nip_emit(n);
-    }
+    nip_init_read(n, NIP_KIND(f->tag) == NIP_F_INIT2, f->location, data, len);
+    nip_emit(n);
     break;
   case NIP_F_SIF:
     nip_sif(n, (const char *)data, len);
