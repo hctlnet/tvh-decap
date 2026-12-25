@@ -83,8 +83,10 @@ address since `open()` (`decap_stats_t`). The host asks from time to time,
 from the thread that feeds the stage:
 
 - `in` and `out`: the units taken and given;
-- `lost`: units the stage knows were lost before it;
-- `errors`: units it dropped as broken;
+- `lost`: units the stage knows were lost before it. A host may take these as
+  a measure of the reception;
+- `errors`: units it dropped itself, because they were broken or because it
+  could not hand them on;
 - `resyncs`: the times it lost its framing and found it again.
 
 A host shows these beside the errors of a stream; `decap-run` prints them for
@@ -102,7 +104,7 @@ each stage at the end of a chain. Each stage counts in units of its own:
 | `rtp-mpa` | datagrams of its group | TS packets | - | incomplete UECP frames in the serial data | - |
 | `rtp-av` | datagrams of its group | TS packets | RTP packets missing by their sequence numbers | pictures' parts left out because a fragment is missing, audio packets the decoder refused, gaps in the audio | - |
 | `sap` | - | - | - | - | - |
-| `ext` | datagrams of its group | TS packets | datagrams that reached no command, because none was running or it did not read fast enough (lost in the stage, not before it) | - | the packets of the command found again after bytes that were no packets |
+| `ext` | datagrams of its group | TS packets | - | datagrams that reached no command, because none was running or it did not read fast enough | the packets of the command found again after bytes that were no packets |
 | `nip` | FLUTE packets of the stream (all its sessions) | TS packets | segments of its service that did not arrive complete; files given up for lack of room | FLUTE packets whose header or place in their file does not fit | - |
 
 ### Data beside the stream: `side()`

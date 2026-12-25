@@ -368,7 +368,7 @@ printf '#!/bin/sh\nexec sleep 30\n' > $T/ext/deaf; chmod 755 $T/ext/deaf
 python3 test/mkmpe.py $T/many.ts 500 239.1.2.3 1234 8000 a55a
 $X $T/many.ts mpe pid=500 ext "239.1.2.3:1234;cmd=deaf" 2> $T/deaf.err > /dev/null
 ok "ext: the datagrams a command did not take are told" "$(grep -c "ext deaf 239.1.2.3:1234 - [0-9]* datagrams left out" $T/deaf.err)" "1"
-ok "stats: ... and counted as lost, as many" "$(told ext $T/deaf.err)" "8000 in, 0 out, $(grep -o "[0-9]* datagrams left out" $T/deaf.err | cut -d' ' -f1) lost, 0 errors, 0 resyncs"
+ok "stats: ... and counted as errors, the same number: they were received" "$(told ext $T/deaf.err)" "8000 in, 0 out, 0 lost, $(grep -o "[0-9]* datagrams left out" $T/deaf.err | cut -d' ' -f1) errors, 0 resyncs"
 # the formats: MicroMPX the stage knows by itself; without its command a format is told only; its provider
 python3 test/mkmpe.py $T/mpx.ts 500 239.1.2.3 1234 20 03000000000000007f80
 python3 test/mkmpe.py $T/nompx.ts 500 239.1.2.3 1234 20 03000000000000007f81
