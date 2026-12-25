@@ -1434,10 +1434,11 @@ nip_segment_ts ( nip_t *n, uint8_t *d, size_t len )
     n->have_ids = 1;
   nip_sdt(n);
   /* (what the segment has on the PIDs of SDT and EIT is left out: theirs
-   * are written here, and two writers of a PID break its counter) */
+   * are written here, and two writers of a PID break its counter. So is
+   * what does not begin with the sync byte of a packet) */
   for (i = 0, from = 0; i + 188 <= len; i += 188) {
     const unsigned pid = (((unsigned)d[i + 1] & 0x1f) << 8) | d[i + 2];
-    if (pid != TS_PID_SDT && pid != TS_PID_EIT) {
+    if (d[i] == 0x47 && pid != TS_PID_SDT && pid != TS_PID_EIT) {
       if (pid != 0x1fff) {
         if (!(n->cc_seen[pid / 8] & (1 << (pid % 8)))) {
           n->cc_seen[pid / 8] |= (uint8_t)(1 << (pid % 8));

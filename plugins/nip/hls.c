@@ -234,6 +234,7 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
   uint64_t seq = 0;
   uint32_t ms = 0;
   int encrypted = 0;
+  int begun = 0;
   double d;
   hls_segment_t *s;
   size_t skip = 0;
@@ -248,7 +249,9 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
   skip = skip > HLS_SEGMENTS ? skip - HLS_SEGMENTS : 0;
   while (hls_line(&p, end, line, sizeof(line))) {
     if (!strncmp(line, "#EXT-X-MEDIA-SEQUENCE:", 22)) {
-      seq = strtoull(line + 22, NULL, 10);
+      /* (it gives the number of the first segment and comes once, before it) */
+      if (!begun)
+        seq = strtoull(line + 22, NULL, 10);
     } else if (!strncmp(line, "#EXT-X-MAP:", 11)) {
       if (hls_attr(line, "URI", v, sizeof(v)))
         hls_resolve(url, v, m->map, sizeof(m->map));
@@ -261,6 +264,7 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
       d = strtod(line + 8, NULL);
       ms = d > 0 && d < 4e6 ? (uint32_t)(d * 1000.0 + 0.5) : 0;
     } else if (line[0] != '#' && line[0] != '\0') {
+      begun = 1;
       if (skip > 0) {
         skip--;
         seq++;
