@@ -323,6 +323,10 @@ typedef struct decap_stage {
 
 #define DECAP_MADE_TSID 1   /* the transport stream id (PAT, SDT) */
 #define DECAP_MADE_ONID 2   /* the original network id (SDT) */
+#define DECAP_MADE_NOTHING 4 /* it gives no TS at all: its probe tells the names
+                             * of other streams (DECAP_FOUND_NAME), and open()
+                             * takes no address. A host does not offer it for
+                             * a chain */
 
 /* a stage built before a field was there does not have it: its size says */
 #define DECAP_STAGE_HAS(s, field) \

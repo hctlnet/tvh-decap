@@ -19,6 +19,7 @@ starts() { $B/decap-run --plugins $B/plugins --stages 2>/dev/null | awk -v n="$1
 ok "a stage that builds its TS says which ids are its own" "$(own rtp-mpa) / $(own ext)" "TSID ONID / TSID ONID"
 ok "a stage that hands a TS on, or gives none, has none of its own" "$(own udp-ts) / $(own bbf-ts) / $(own mpe)" "none / none / none"
 ok "a stage that starts a program says how long that may take, the others nothing" "$(starts ext) / $(starts mpe) / $(starts rtp-mpa)" "30000 ms / at once / at once"
+ok "a stage that unpacks nothing says so" "$($B/decap-run --plugins $B/plugins --stages 2>/dev/null | grep -c "names only") $($B/decap-run --plugins $B/plugins --stages 2>/dev/null | grep "^sap  *IP -> names only" | wc -l)" "1 1"
 # (the DAB stages are built with libdvbdab only)
 if [ -e $B/plugins/dab.so ]; then
   ok "the DAB stages make up the original network id only" "$(own dab-edi) / $(own dab-eti) / $(own dab-tsni)" "ONID / ONID / ONID"

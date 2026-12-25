@@ -25,10 +25,10 @@
  * carries its datagrams. What a service description table is for a TS: the
  * streams themselves name nothing.
  *
- * The stage unpacks nothing. Its probe tells the names, each as a find
- * with DECAP_FOUND_NAME: the address says where the stream is from the mux
- * down ("pid=1001 229.0.0.1:10001"), the label what it is called: the
- * session name "s=" of the description and its information line "i=", as
+ * The stage unpacks nothing (DECAP_MADE_NOTHING). Its probe tells the names,
+ * each as a find with DECAP_FOUND_NAME: the address says where the stream is
+ * from the mux down ("pid=1001 229.0.0.1:10001"), the label what it is called:
+ * the session name "s=" of the description and its information line "i=", as
  * "<s> \u00b7 <i>" - one of them where the other is missing or the same.
  * An announcement without the PID names nothing here: a group alone does
  * not say where in the mux it is.
@@ -242,6 +242,7 @@ static const decap_stage_t decap_stage_sap = {
   .open        = sap_stage_open,
   .feed        = sap_stage_feed,
   .close       = sap_stage_close,
+  .made        = DECAP_MADE_NOTHING,
 };
 
 static const decap_stage_t *const sap_stages[] = { &decap_stage_sap, NULL };

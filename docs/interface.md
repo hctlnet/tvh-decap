@@ -132,6 +132,11 @@ the signal does not provide. It says which ones it made up in `made`
 absent. The DAB stages make up the original network id only: the transport
 stream id of their TS is the id of the ensemble.
 
+A stage may also unpack nothing at all. The probe of `sap` tells the names of
+other streams, and its `open()` takes no address. Such a stage has
+`DECAP_MADE_NOTHING` in `made`: a host lets it probe, but does not offer it as
+a part of a chain.
+
 A stage that does not deliver at once says in `start_ms` how long it may take
 from its first input to its first packet: a receiver that has to find its
 signal, or a program started for the stream (`ext`: 30 s). A host that checks

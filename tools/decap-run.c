@@ -496,10 +496,11 @@ list_stages ( void )
     start[0] = '\0';
     if (start_ms)
       snprintf(start, sizeof(start), "  starts within %u ms", start_ms);
-    printf("%-8s %s -> %s  %-24s %s%s%s%s%s\n", (*s)->name, kind_name((*s)->in), kind_name((*s)->out),
+    printf("%-8s %s -> %s  %-24s %s%s%s%s%s\n", (*s)->name, kind_name((*s)->in),
+           (made & DECAP_MADE_NOTHING) ? "names only" : kind_name((*s)->out),
            (*s)->title, decap_stage_origin(*s) ? decap_stage_origin(*s) : "built in",
-           made ? "  its own:" : "", (made & DECAP_MADE_TSID) ? " TSID" : "",
-           (made & DECAP_MADE_ONID) ? " ONID" : "", start);
+           (made & (DECAP_MADE_TSID | DECAP_MADE_ONID)) ? "  its own:" : "",
+           (made & DECAP_MADE_TSID) ? " TSID" : "", (made & DECAP_MADE_ONID) ? " ONID" : "", start);
   }
   return 0;
 }
