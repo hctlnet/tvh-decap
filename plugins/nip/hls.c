@@ -233,6 +233,7 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
   char v[HLS_URL];
   uint64_t seq = 0;
   uint32_t ms = 0;
+  int encrypted = 0;
   double d;
   hls_segment_t *s;
   size_t skip = 0;
@@ -252,8 +253,9 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
       if (hls_attr(line, "URI", v, sizeof(v)))
         hls_resolve(url, v, m->map, sizeof(m->map));
     } else if (!strncmp(line, "#EXT-X-KEY:", 11)) {
-      if (hls_attr(line, "METHOD", v, sizeof(v)) && strcmp(v, "NONE"))
-        m->encrypted = 1;
+      /* (it applies to the segments after it, up to the next such tag) */
+      if (hls_attr(line, "METHOD", v, sizeof(v)))
+        encrypted = strcmp(v, "NONE") != 0;
     } else if (!strncmp(line, "#EXTINF:", 8)) {
       /* (a duration that is none - below 0, beyond what the number holds: 0) */
       d = strtod(line + 8, NULL);
@@ -267,8 +269,9 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
       }
       s = &m->segment[m->nsegments++];
       hls_resolve(url, line, s->url, sizeof(s->url));
-      s->seq = seq++;
+      s->seq = (int64_t)(seq++ & (uint64_t)HLS_NUMBER);
       s->ms = ms;
+      s->encrypted = encrypted;
       ms = 0;
     }
   }

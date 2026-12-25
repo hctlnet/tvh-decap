@@ -453,7 +453,7 @@ $NIP $T/nip-sa.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2a.ts 2> $T/nip2a.err
 ok "nip: an audio rendition at the address of the variant is in its segments: video alone goes out" "$? / $(python3 test/tsinfo.py $T/nip2a.ts pes)" "0 / 0x100: 50 units, first pts 1080000, h264"
 python3 test/mknip.py $T/nip-ss.ts 600 same-segments
 $NIP $T/nip-ss.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2b.ts 2> $T/nip2b.err
-ok "nip: ... and an audio playlist that lists the segments of the video has no audio of its own" "$? / $(python3 test/tsinfo.py $T/nip2b.ts pes) / $(told nip $T/nip2b.err)" "0 / 0x100: 25 units, first pts 1080000, h264 / 413 in, 30 out, 1 lost, 0 errors, 0 resyncs"
+ok "nip: ... and an audio playlist that lists the segments of the video has no audio of its own" "$? / $(python3 test/tsinfo.py $T/nip2b.ts pes) / $(told nip $T/nip2b.err)" "0 / 0x100: 50 units, first pts 1080000, h264 / 413 in, 60 out, 0 lost, 0 errors, 0 resyncs"
 python3 test/mknip.py $T/nip-er.ts 600 empty-run
 $NIP $T/nip-er.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2c.ts 2> $T/nip2c.err
 ok "nip: a run of samples that have no size gives nothing, whatever its count: the other segments go out" "$? / $(python3 test/tsinfo.py $T/nip2c.ts pes)" "0 / 0x100: 25 units, first pts 1170000, h264; 0x101: 94 units, first pts 1080480, adts"

@@ -33,6 +33,8 @@
 #define HLS_VARIANTS  16              /* if there are more, those with the highest rates are kept */
 #define HLS_AUDIOS    24
 #define HLS_SEGMENTS  64
+#define HLS_NUMBER    INT64_C(0x3fffffffffffffff)     /* the bits of a segment number that are used:
+                                       * numbers can then be added and compared as signed ones */
 
 typedef struct hls_variant {
   char     url[HLS_URL];
@@ -40,13 +42,14 @@ typedef struct hls_variant {
   int      width;
   int      height;
   char     audio[64];     /* the group of its audio renditions, "" none */
-  char     codecs[64];
+  char     codecs[128];   /* "" not said */
 } hls_variant_t;
 
 typedef struct hls_audio {
   char url[HLS_URL];      /* "" : in the segments of the variant */
   char group[64];
   char lang[16];
+  char codecs[64];        /* from DASH; HLS does not give them: "" */
   int  dflt;
 } hls_audio_t;
 
@@ -59,13 +62,13 @@ typedef struct hls_master {
 
 typedef struct hls_segment {
   char     url[HLS_URL];
-  uint64_t seq;           /* its number (by_time: when it starts, microseconds) */
+  int64_t  seq;           /* its number, never below 0 (by_time: when it starts, microseconds) */
   uint32_t ms;            /* its duration */
+  int      encrypted;     /* an EXT-X-KEY with a method applies to it */
 } hls_segment_t;
 
 typedef struct hls_media {
   char          map[HLS_URL];   /* the initialisation segment (EXT-X-MAP), "" none */
-  int           encrypted;      /* its segments are (EXT-X-KEY with a method) */
   int           by_time;        /* of DASH with $Time$: the segments have no numbers */
   int           nsegments;      /* the last HLS_SEGMENTS of the list */
   hls_segment_t segment[HLS_SEGMENTS];
