@@ -69,6 +69,8 @@
 #define NIP_PID_AUDIO    0x0101
 #define NIP_TS_OFFSET    (10 * 90000ULL)  /* added to every time: room for the PCR below it */
 #define NIP_PCR_LEAD     63000            /* the PCR is that far before the decoding time (0.7 s) */
+#define NIP_REORDER      45000            /* the longest time by which a picture is shown before its
+                                           * fragment has it decoded (0.5 s) */
 #define NIP_GROWTH(len)  (4 * (uint64_t)(len) + (1u << 20))     /* the most bytes of transport stream that
                                            * a segment of len bytes may become: every access unit takes at
                                            * least one packet, and there are a few thousand of them */
@@ -186,6 +188,9 @@ typedef struct nip_track {
   int         have_init;
   ts_pes_t    pes;
   char        lang[4];
+  uint64_t    lead;             /* how much earlier than its fragments say it is decoded (90 kHz) */
+  uint64_t    dts;              /* the last decoding time that went out, ... */
+  int         have_dts;         /* ... when one did */
 } nip_track_t;
 
 /* another variant of the presentation: a segment of it goes out when the
@@ -1254,10 +1259,23 @@ nip_segment_ts ( nip_t *n, uint8_t *d, size_t len )
 
 /* --- MP4 fragments ------------------------------------------------------- */
 
-static uint64_t
-nip_time ( uint64_t t, uint32_t timescale )
+/* how far the time a is after b (90 kHz): a difference of 33 bits, within
+ * some 13 hours */
+static int64_t
+nip_apart ( uint64_t a, uint64_t b )
 {
-  return ((t / timescale) * 90000 + (t % timescale) * 90000 / timescale + NIP_TS_OFFSET) & 0x1ffffffffULL;
+  return (int64_t)((a - b) << 31) >> 31;
+}
+
+/* a time of a track as the transport stream has it: in 90 kHz, less what the
+ * edit list of the track leaves out */
+static uint64_t
+nip_time ( const mp4_track_t *t, uint64_t time )
+{
+  const int64_t s = (int64_t)(time - (uint64_t)t->shift);
+  const int64_t ts = (int64_t)t->timescale;
+
+  return ((uint64_t)(s / ts) * 90000 + (uint64_t)(s % ts * 90000 / ts) + NIP_TS_OFFSET) & 0x1ffffffffULL;
 }
 
 typedef struct nip_collect {
@@ -1270,7 +1288,7 @@ nip_sample ( void *opaque, const mp4_sample_t *sm )
 {
   const nip_collect_t *c = opaque;
   nip_t *n = c->n;
-  const uint32_t ts = n->trk[c->trk].mp4.timescale;
+  const mp4_track_t *t = &n->trk[c->trk].mp4;
   nip_au_t *a;
   int cap;
 
@@ -1284,8 +1302,8 @@ nip_sample ( void *opaque, const mp4_sample_t *sm )
     n->aucap = cap;
   }
   a = &n->au[n->nau++];
-  a->dts = nip_time(sm->dts, ts);
-  a->pts = nip_time((uint64_t)((int64_t)sm->dts + sm->cto), ts);
+  a->dts = nip_time(t, sm->dts);
+  a->pts = nip_time(t, sm->dts + (uint64_t)sm->cto);
   a->data = sm->data;
   a->size = sm->size;
   a->trk = (uint8_t)c->trk;
@@ -1299,8 +1317,7 @@ nip_au_cmp ( const void *a, const void *b )
   const nip_au_t *x = a;
   const nip_au_t *y = b;
 
-  /* (the times wrap at 33 bits: a segment is far shorter than half of that) */
-  const int64_t d = (int64_t)((x->dts - y->dts) << 31) >> 31;
+  const int64_t d = nip_apart(x->dts, y->dts);
 
   if (d != 0)
     return d < 0 ? -1 : 1;
@@ -1429,6 +1446,43 @@ nip_audio_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   return len;
 }
 
+/* Pictures that are shown in another order than they are decoded in may have
+ * negative composition offsets (CMAF writes them this way): their fragment has
+ * them shown before they are decoded, which a transport stream must not say.
+ * All pictures of the track are therefore decoded earlier, by the most that
+ * any of them has been ahead so far */
+static void
+nip_reorder ( nip_t *n )
+{
+  nip_track_t *t = &n->trk[0];
+  int64_t d;
+  int i;
+
+  for (i = 0; i < n->nau; i++) {
+    d = nip_apart(n->au[i].dts, n->au[i].pts);
+    if (n->au[i].trk == 0 && d > (int64_t)t->lead)
+      t->lead = d < NIP_REORDER ? (uint64_t)d : NIP_REORDER;
+  }
+}
+
+/* when a picture is decoded: earlier than its fragment says, by the lead of
+ * its track, but after the picture before it (which may have gone out with a
+ * smaller lead) and no later than it is shown */
+static uint64_t
+nip_decoded ( nip_track_t *t, const nip_au_t *a )
+{
+  uint64_t dts = (a->dts - t->lead) & 0x1ffffffffULL;
+  int64_t d;
+
+  if (t->have_dts && (d = nip_apart(dts, t->dts)) <= 0 && d > -NIP_REORDER)
+    dts = (t->dts + 1) & 0x1ffffffffULL;
+  if (nip_apart(dts, a->pts) > 0)
+    dts = a->pts;
+  t->dts = dts;
+  t->have_dts = 1;
+  return dts;
+}
+
 /* a segment of the video rendition and the one of the audio rendition that
  * goes with it (NULL: none, or lost; the same one when the variant has both
  * in its segments) as a piece of transport stream */
@@ -1446,6 +1500,7 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
   n->nau = 0;
   if (n->trk[0].have_init)
     mp4_fragments(v, vlen, &n->trk[0].mp4, nip_sample, &c);
+  nip_reorder(n);
   c.trk = 1;
   if (au != NULL && n->trk[1].have_init)
     mp4_fragments(au, aulen, &n->trk[1].mp4, nip_sample, &c);
@@ -1482,7 +1537,7 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
                    !n->trk[0].have_init || n->trk[0].mp4.codec == MP4_AAC,
                    (a->dts - NIP_PCR_LEAD) & 0x1ffffffffULL, 1, nip_out, n);
     } else if ((l = nip_video_au(n, t, a)) != 0) {
-      ts_pes_out(&n->trk[a->trk].pes, n->aubuf, l, a->pts, a->dts, 1,
+      ts_pes_out(&n->trk[a->trk].pes, n->aubuf, l, a->pts, nip_decoded(&n->trk[a->trk], a), 1,
                  (a->dts - NIP_PCR_LEAD) & 0x1ffffffffULL, a->sync, nip_out, n);
     }
   }
@@ -1549,14 +1604,6 @@ nip_fmp4 ( const nip_t *n )
 {
   return n->trk[0].media.map[0] != '\0' ||
          (n->trk[0].media.nsegments > 0 && nip_ext(n->trk[0].media.segment[0].url, ".m4s"));
-}
-
-/* how far the time a is after b (90 kHz): a difference of 33 bits, within
- * some 13 hours */
-static int64_t
-nip_apart ( uint64_t a, uint64_t b )
-{
-  return (int64_t)((a - b) << 31) >> 31;
 }
 
 /* another variant whose list was read and whose numbers are known as the
@@ -2342,6 +2389,8 @@ nip_take ( nip_t *n, const nip_master_t *m, int v )
     n->trk[i].media.nsegments = 0;
     n->trk[i].init_url[0] = '\0';
     n->trk[i].have_init = 0;
+    n->trk[i].lead = 0;
+    n->trk[i].have_dts = 0;
   }
   nip_copy(n->trk[0].url, sizeof(n->trk[0].url), m->master.variant[v].url);
   n->master = (int)(m - n->masters);
@@ -2445,6 +2494,10 @@ nip_anew ( nip_t *n )
   /* (what the numbers of the other variants are is learnt anew) */
   for (k = 0; k < n->nalt; k++)
     n->alt[k].mapped = 0;
+  for (k = 0; k < 2; k++) {
+    n->trk[k].lead = 0;
+    n->trk[k].have_dts = 0;
+  }
   nip_cc_gap(n);
 }
 
