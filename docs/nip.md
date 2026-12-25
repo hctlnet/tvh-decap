@@ -104,22 +104,34 @@ these; provider, logo and guide are still those of the service list.
 ## Guide
 
 The content guide (TV-Anytime, named by the content guide manifest of the
-stream) is written as an EIT schedule of the service (PID 0x12, actual TS):
+stream) is written as an EIT schedule of the service (PID 0x12, actual TS).
+It may be one document or many, for example one for each day or group of
+services, and the manifest names them one by one or by their directory:
 
 - the events of its `serviceIDRef`, in each language a programme is
   described in (four at most);
 - with the short and the long synopsis, and the genre where it is of the
   DVB scheme (`urn:dvb:metadata:cs:ContentSubject`, the two nibbles of the
   content descriptor);
-- events of a programme the document does not describe are left out;
+- events of a programme its document does not describe, or that has no title
+  there, are left out;
+- where events of two documents overlap, the one from the newer document
+  counts;
 - the schedule starts today (UTC; its first segment is the first three hours
   of today, as TS 101 211 has it). Events that ended before are left out,
   and the sections are made anew when the day changes.
 
-The guide is one large file in a slow carousel (20 minutes a round where it
-was measured). It is put together from its symbols across all receivers of
-the plugin in the process, also beyond the life of one of them, and once it
-is complete it serves every service of the stream at once.
+The guide is large, and its carousel is slow (20 minutes a round where it was
+measured). Its documents are put together from their symbols across all
+receivers of the plugin in the process, also beyond the life of one of them,
+and once one is complete it serves every service of the stream at once. When
+the sender exchanges the guide, the old edition stays until something of the
+new one was read. A document that came whole and cannot be read (parts of two
+editions under one name) is collected anew.
+
+Up to 256 documents of 16 MiB each are kept, 64 MiB of them at most for all
+receivers. A document that has to wait gets room as soon as another one is no
+longer used. One that nobody asked for in a day is dropped.
 
 ## Logo
 

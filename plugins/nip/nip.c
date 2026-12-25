@@ -49,7 +49,11 @@
 #define NIP_LIST         (4u << 20)       /* a service list at most */
 #define NIP_SEGMENT      (48u << 20)      /* a segment at most */
 #define NIP_AUS          (1 << 16)        /* access units of a segment at most */
-#define NIP_GUIDES       4                /* documents of a content guide */
+#define NIP_GUIDES       64               /* addresses of a content guide, each of a document or a directory */
+#define NIP_GUIDE_FILES  256              /* the documents of it that are kept ... */
+#define NIP_GUIDE_BYTES  (32u << 20)      /* ... and what they say of the service, at most */
+#define NIP_GUIDE_ONCE   (4u << 20)       /* the bytes of documents read before a segment of the service: the
+                                           * rest waits for the next segment */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
 #define NIP_RETAKES      HLS_VARIANTS     /* times a variant of a higher rate takes the place of the one
@@ -106,17 +110,25 @@ typedef struct nip_note {
   uint32_t file;                /* a service description: the file it is from (a sum of its address) */
 } nip_note_t;
 
-/* a document of the content guide (the stream names them) */
+/* a document of the content guide, and what it says of the service. When
+ * another edition of it is sent, that one is collected, and the events of
+ * the old one stay until the new one has been read */
 typedef struct nip_guide_doc {
-  char     url[HLS_URL];        /* as the stream names it: the address of a document, or the directory
-                                 * its documents are in */
-  char     file[HLS_URL];       /* the document that is sent now */
-  char     md5[48];             /* as its file table has it; with the length: which file it is */
-  uint64_t length;              /* 0: no table listed it yet */
-  int      packed;
-  int      read;                /* its events are in the guide */
-  int      told;                /* how much of it was said to be here, in tenths */
-  uint32_t pieces;              /* that came, to say it now and then */
+  char        file[HLS_URL];
+  char        md5[48];          /* as its file table has it; with the length: which edition it is */
+  uint64_t    length;           /* 0: the table does not say it, and no piece of it came yet */
+  uint32_t    toi;
+  int         packed;
+  int         whole;            /* all of it is here */
+  int         broken;           /* the log already says that it came whole and cannot be unpacked */
+  int         former;           /* the stream no longer names it: its events stay until another one was read */
+  int         told;             /* how much of it was said to be here, in tenths */
+  uint32_t    pieces;           /* that came, to say it now and then */
+  uint64_t    listed;           /* when a table listed it, or a piece of it came (NIP_NOW) */
+  uint64_t    edition;          /* the datagram with which this edition was first listed: the newer
+                                 * the document, the higher it is */
+  uint64_t    read;             /* the edition its events are of, 0 none */
+  nip_guide_t guide;            /* its events */
 } nip_guide_doc_t;
 
 /* a media playlist with segments that came in a session */
@@ -357,10 +369,14 @@ struct nip {
   uint8_t        sdt_version;
   uint32_t       sdt_said;      /* of what the last SDT said: its version changes with that */
   /* its guide */
-  nip_guide_doc_t doc[NIP_GUIDES];
+  char           guide_url[NIP_GUIDES][HLS_URL];
+  int            nguide_urls;
+  nip_guide_doc_t *doc;         /* grows as documents are found, up to NIP_GUIDE_FILES */
   int            ndocs;
+  int            docs_max;
+  size_t         guide_bytes;   /* what they say of the service, together */
+  int            guide_told;    /* the log says that not all of the guide is kept */
   char           guide_ref[160];
-  nip_guide_t    guide;
   nip_eit_t      eit;
   int            eit_stale;     /* the guide changed: its sections are made anew */
   int64_t        eit_day;       /* ... from this day on (since 1970, UTC): anew with the next one */
@@ -1218,63 +1234,232 @@ nip_under ( const char *dir, const char *location )
   return n > 0 && !strncmp(a, b, n) && b[n] == '/' && strchr(b + n + 1, '/') == NULL && nip_ext(b, ".xml");
 }
 
-typedef struct nip_guide_read {
+/* whether an address is that of a document of the guide */
+static int
+nip_guide_names ( const nip_t *n, const char *location )
+{
+  int i;
+
+  for (i = 0; i < n->nguide_urls; i++)
+    if (nip_same(n->guide_url[i], location) || nip_under(n->guide_url[i], location))
+      return 1;
+  return 0;
+}
+
+static void
+nip_guide_more ( nip_t *n, const char *what )
+{
+  if (!n->guide_told)
+    nip_log(n, 4, "nip: the content guide has more %s than are kept: a part of it is left out", what);
+  n->guide_told = 1;
+}
+
+/* what a document says of the service is forgotten */
+static void
+nip_guide_forget ( nip_t *n, nip_guide_doc_t *doc )
+{
+  if (doc->guide.nev > 0)
+    n->eit_stale = 1;
+  n->guide_bytes -= doc->guide.bytes;
+  nip_guide_clear(&doc->guide);
+  doc->read = 0;
+}
+
+/* a place for one more document, NULL: there is none. When there are too
+ * many, one that has not been listed for a while makes room; those that say
+ * nothing of the service go first */
+static nip_guide_doc_t *
+nip_guide_place ( nip_t *n )
+{
+  nip_guide_doc_t *doc = NULL;
+  nip_guide_doc_t *d;
+  int max;
+  int i;
+
+  if (n->ndocs == n->docs_max && n->docs_max < NIP_GUIDE_FILES) {
+    max = n->docs_max ? n->docs_max * 2 : 4;
+    if ((d = realloc(n->doc, sizeof(*d) * (size_t)max)) == NULL)
+      return NULL;
+    n->doc = d;
+    n->docs_max = max;
+  }
+  if (n->ndocs < n->docs_max) {
+    doc = &n->doc[n->ndocs++];
+  } else {
+    for (i = 0; i < n->ndocs; i++) {
+      d = &n->doc[i];
+      if (d->listed + NIP_STALE > NIP_NOW(n))
+        continue;
+      if (doc == NULL || (doc->guide.nev > 0 && d->guide.nev == 0) ||
+          ((doc->guide.nev > 0) == (d->guide.nev > 0) && d->listed < doc->listed))
+        doc = d;
+    }
+    if (doc == NULL) {
+      nip_guide_more(n, "documents");
+      return NULL;
+    }
+    nip_guide_forget(n, doc);
+  }
+  memset(doc, 0, sizeof(*doc));
+  return doc;
+}
+
+/* a file of a table that is a document of the guide; NULL: it is none, or
+ * there is no place for it */
+static nip_guide_doc_t *
+nip_guide_listed ( nip_t *n, const flute_file_t *f )
+{
+  nip_guide_doc_t *doc = NULL;
+  int other;
+  int i;
+
+  if (strlen(f->location) >= sizeof(doc->file) || !nip_guide_names(n, f->location))
+    return NULL;
+  if (f->length > NIP_STORE_FILE) {
+    nip_guide_more(n, "bytes");
+    return NULL;
+  }
+  for (i = 0; i < n->ndocs && doc == NULL; i++)
+    if (nip_same(n->doc[i].file, f->location))
+      doc = &n->doc[i];
+  if (doc == NULL && (doc = nip_guide_place(n)) == NULL)
+    return NULL;
+  /* whether it is another edition: by the sum and the length the table gives.
+   * If it gives neither, another TOI means another edition */
+  other = doc->edition == 0 || strncmp(doc->md5, f->md5, sizeof(doc->md5) - 1) ||
+          (f->length != 0 ? doc->length != f->length : f->md5[0] == '\0' && doc->toi != f->toi);
+  if (other) {
+    nip_copy(doc->file, sizeof(doc->file), f->location);
+    nip_copy(doc->md5, sizeof(doc->md5), f->md5);
+    doc->length = f->length;
+    doc->packed = f->packed;
+    doc->whole = 0;
+    doc->broken = 0;
+    doc->told = 0;
+    doc->edition = n->datagrams;
+  }
+  doc->toi = f->toi;
+  doc->former = 0;
+  doc->listed = NIP_NOW(n);
+  return doc;
+}
+
+typedef struct nip_guide_got {
   nip_t           *n;
   nip_guide_doc_t *doc;
-} nip_guide_read_t;
+  int              broken;      /* it cannot be unpacked */
+} nip_guide_got_t;
 
 static void
 nip_guide_doc ( void *opaque, const uint8_t *d, size_t len )
 {
-  nip_guide_read_t *r = opaque;
+  nip_guide_got_t *r = opaque;
   nip_t *n = r->n;
+  nip_guide_doc_t *doc = r->doc;
   uint8_t *un = NULL;
   size_t unlen = 0;
-  int added;
+  int events;
 
-  if (r->doc->packed) {
-    if (!flute_unpack(d, len, &un, &unlen))
+  if (doc->packed) {
+    if (!flute_unpack(d, len, &un, &unlen)) {
+      r->broken = 1;
       return;
+    }
     d = un;
     len = unlen;
   }
-  added = nip_guide_add(&n->guide, (const char *)d, len, n->guide_ref);
+  nip_guide_forget(n, doc);
+  events = nip_guide_read(&doc->guide, (const char *)d, len, n->guide_ref);
   free(un);
-  r->doc->read = 1;
-  if (added > 0)
+  if (doc->guide.bytes > NIP_GUIDE_BYTES - n->guide_bytes) {
+    nip_guide_more(n, "events");
+    nip_guide_clear(&doc->guide);
+  }
+  n->guide_bytes += doc->guide.bytes;
+  doc->read = doc->edition;
+  if (events > 0)
     n->eit_stale = 1;
-  nip_log(n, 6, "nip: %s: %d events of the guide %s", n->name[0] ? n->name : "service",
-          added < 0 ? 0 : added, nip_tail(r->doc->file));
+  nip_log(n, events > 0 ? 6 : 7, "nip: %s: %d events of the guide %s", n->name[0] ? n->name : "service",
+          events < 0 ? 0 : events, nip_tail(doc->file));
 }
 
-/* a document of the guide that is whole (this receiver or another one of
- * the process put it together) is read for the service; 1 when it is whole */
-static int
-nip_guide_try ( nip_t *n, nip_guide_doc_t *doc )
-{
-  nip_guide_read_t r = { n, doc };
-
-  if (doc->length == 0)
-    return 0;
-  /* (a service the guide does not name reads nothing, and need not go on
-   * collecting what is whole) */
-  if (doc->read || n->guide_ref[0] == '\0')
-    return nip_store_have(doc->file, doc->md5, doc->length) == 1000;
-  return nip_store_read(doc->file, doc->md5, doc->length, nip_guide_doc, &r);
-}
-
-/* the guide is read anew: its documents changed, or what it calls the
- * service */
+/* reads the documents that are whole for the service, whether this receiver
+ * or another one of the process put them together. One that cannot be
+ * unpacked although all of it came has parts of two editions, or was damaged
+ * on its way: it is collected anew */
 static void
-nip_guide_again ( nip_t *n )
+nip_guide_due ( nip_t *n )
 {
+  nip_guide_got_t r = { n, NULL, 0 };
+  nip_guide_doc_t *doc;
+  uint64_t bytes = 0;
+  int again = 0;
+  int got = 0;
+  int i;
+  int j;
+
+  /* (nothing is read for a service the guide does not name) */
+  if (n->guide_ref[0] == '\0')
+    return;
+  for (i = 0; i < n->ndocs && bytes < NIP_GUIDE_ONCE; i++) {
+    doc = &n->doc[i];
+    if (!doc->whole || doc->read == doc->edition)
+      continue;
+    bytes += doc->length;
+    r.doc = doc;
+    r.broken = 0;
+    if (!nip_store_read(doc->file, doc->md5, doc->length, nip_guide_doc, &r) || r.broken) {
+      if (r.broken) {
+        nip_store_drop(doc->file, doc->md5, doc->length);
+        if (!doc->broken)
+          nip_log(n, 4, "nip: the guide %s came whole and cannot be unpacked: it is collected anew",
+                  nip_tail(doc->file));
+        doc->broken = 1;
+      }
+      doc->whole = 0;
+      again = 1;
+    } else if (doc->guide.nev > 0 && !doc->former) {
+      got = 1;
+    }
+  }
+  if (got) {
+    for (i = 0, j = 0; i < n->ndocs; i++) {
+      if (n->doc[i].former)
+        nip_guide_forget(n, &n->doc[i]);
+      else if (j++ != i)
+        n->doc[j - 1] = n->doc[i];
+    }
+    n->ndocs = j;
+  }
+  if (again)
+    flute_ask_again(n->flute);
+}
+
+/* the events of all documents, those of the newest one first; documents that
+ * were listed together keep their order. 0: no memory */
+static int
+nip_guide_all ( const nip_t *n, int64_t today, nip_schedule_t *all )
+{
+  const nip_guide_doc_t *d;
+  uint64_t read = UINT64_MAX;
+  int at = -1;
+  int next;
   int i;
 
-  nip_guide_clear(&n->guide);
-  n->eit_stale = 1;
-  for (i = 0; i < n->ndocs; i++) {
-    n->doc[i].read = 0;
-    nip_guide_try(n, &n->doc[i]);
+  for (;;) {
+    next = -1;
+    for (i = 0; i < n->ndocs; i++) {
+      d = &n->doc[i];
+      if (d->guide.nev > 0 && (d->read < read || (d->read == read && i > at)) &&
+          (next < 0 || d->read > n->doc[next].read))
+        next = i;
+    }
+    if (next < 0)
+      return 1;
+    if (!nip_schedule_add(all, &n->doc[next].guide, today))
+      return 0;
+    at = next;
+    read = n->doc[next].read;
   }
 }
 
@@ -1285,28 +1470,34 @@ nip_guide_list ( nip_t *n, const char *txt, size_t len )
   xml_span_t doc = { txt, txt + len };
   xml_span_t tag;
   xml_span_t body;
-  char url[NIP_GUIDES][HLS_URL];
+  char (*url)[HLS_URL];
   int count = 0;
   int i;
 
-  while (count < NIP_GUIDES && xml_next(&doc, "TagRef", &tag, &body)) {
+  if ((url = calloc(NIP_GUIDES, sizeof(*url))) == NULL)
+    return;
+  while (xml_next(&doc, "TagRef", &tag, &body)) {
+    if (count == NIP_GUIDES) {
+      nip_guide_more(n, "addresses");
+      break;
+    }
     xml_text(body, url[count], sizeof(url[count]));
     if (url[count][0] != '\0')
       count++;
   }
-  for (i = 0; i < count && count == n->ndocs; i++)
-    if (strcmp(url[i], n->doc[i].url))
+  for (i = 0; i < count && count == n->nguide_urls; i++)
+    if (strcmp(url[i], n->guide_url[i]))
       break;
-  if (i == count && count == n->ndocs)
-    return;                     /* as it was */
-  memset(n->doc, 0, sizeof(n->doc));
-  for (i = 0; i < count; i++)
-    nip_copy(n->doc[i].url, sizeof(n->doc[i].url), url[i]);
-  n->ndocs = count;
-  for (i = 0; i < count; i++)
-    nip_log(n, 7, "nip: a document of the guide: %s", n->doc[i].url);
-  nip_guide_again(n);
-  flute_ask_again(n->flute);
+  if (i < count || count != n->nguide_urls) {
+    memcpy(n->guide_url, url, sizeof(n->guide_url));
+    n->nguide_urls = count;
+    for (i = 0; i < count; i++)
+      nip_log(n, 7, "nip: a document of the guide: %s", url[i]);
+    for (i = 0; i < n->ndocs; i++)
+      n->doc[i].former = !nip_guide_names(n, n->doc[i].file);
+    flute_ask_again(n->flute);
+  }
+  free(url);
 }
 
 /* the service is named: as the host calls it, else from the list when it
@@ -1316,6 +1507,7 @@ static void
 nip_names ( nip_t *n )
 {
   const nip_service_t *sv = n->pres_url[0] ? nip_service_of(n, n->pres_url) : NULL;
+  int i;
 
   if (sv != NULL) {
     nip_copy(n->name, sizeof(n->name), sv->name);
@@ -1328,7 +1520,8 @@ nip_names ( nip_t *n )
     }
     if (strcmp(n->guide_ref, sv->guide)) {
       nip_copy(n->guide_ref, sizeof(n->guide_ref), sv->guide);
-      nip_guide_again(n);
+      for (i = 0; i < n->ndocs; i++)
+        nip_guide_forget(n, &n->doc[i]);
     }
   } else if (n->pres_url[0] != '\0') {
     /* (not in a list) */
@@ -1348,6 +1541,7 @@ static void
 nip_sdt ( nip_t *n )
 {
   uint8_t sec[TS_SECTION_MAX];
+  nip_schedule_t all;
   uint32_t said;
   size_t l;
   int count;
@@ -1362,16 +1556,20 @@ nip_sdt ( nip_t *n )
     if (n->logo_told++ == 0)
       n->logo_again = n->segments + NIP_LOGO_AGAIN;
   }
+  nip_guide_due(n);
   if (n->eit_stale || today != n->eit_day) {
     n->eit_stale = 0;
     n->eit_pos = 0;
     n->eit_day = today;
-    if (!nip_eit_build(&n->guide, n->sid, n->tsid, NIP_SDT_ONID, today, &n->eit))
+    memset(&all, 0, sizeof(all));
+    if (!nip_guide_all(n, today, &all) ||
+        !nip_eit_build(&all, n->sid, n->tsid, NIP_SDT_ONID, today, &n->eit))
       nip_log(n, 3, "nip: no memory for the guide");
     else if (n->eit.n > 0)
       nip_log(n, 6, "nip: %s: guide of %d events in %d sections; %d without a description left out, "
               "%d had no room", n->name[0] ? n->name : "service", n->eit.events, n->eit.n,
               n->eit.untold, n->eit.dropped);
+    nip_schedule_clear(&all);
   }
   /* (a table that says something else than the last one is a new version
    * of it: a receiver reads a version once) */
@@ -2675,6 +2873,7 @@ static int
 nip_want_kind ( void *opaque, flute_file_t *f )
 {
   nip_t *n = opaque;
+  nip_guide_doc_t *doc;
   nip_done_t *done;
   nip_id_t id;
   int init = 0;
@@ -2723,22 +2922,11 @@ nip_want_kind ( void *opaque, flute_file_t *f )
     f->tag = (void *)(intptr_t)NIP_F_GUIDES;
     return 1;
   }
-  for (i = 0; i < n->ndocs; i++) {
-    nip_guide_doc_t *doc = &n->doc[i];
-    if (f->length > NIP_STORE_FILE || !(nip_same(doc->url, f->location) || nip_under(doc->url, f->location)))
-      continue;
+  if ((doc = nip_guide_listed(n, f)) != NULL) {
     /* (a length the table does not say comes with the first piece) */
-    if ((f->length != 0 && doc->length != f->length) || strcmp(doc->md5, f->md5) ||
-        !nip_same(doc->file, f->location)) {
-      /* (another file than the one read) */
-      nip_copy(doc->file, sizeof(doc->file), f->location);
-      nip_copy(doc->md5, sizeof(doc->md5), f->md5);
-      doc->length = f->length;
-      doc->packed = f->packed;
-      if (doc->read)
-        nip_guide_again(n);
-    }
-    if (nip_guide_try(n, doc))
+    if (!doc->whole)
+      doc->whole = nip_store_have(doc->file, doc->md5, doc->length) == 1000;
+    if (doc->whole)
       return 0;
     f->tag = (void *)(intptr_t)NIP_F_GUIDE;
     return FLUTE_PIECES;
@@ -3827,27 +4015,33 @@ static int
 nip_piece ( void *opaque, const flute_file_t *f, uint64_t offset, const uint8_t *data, size_t len )
 {
   nip_t *n = opaque;
+  nip_guide_doc_t *doc = NULL;
   int i;
 
-  for (i = 0; i < n->ndocs; i++)
+  for (i = 0; i < n->ndocs && doc == NULL; i++)
     if (nip_same(n->doc[i].file, f->location) && (n->doc[i].length == f->length || n->doc[i].length == 0) &&
-        !strcmp(n->doc[i].md5, f->md5))
-      break;
-  if (i == n->ndocs || f->length > NIP_STORE_FILE)
-    return 1;                   /* no document of the guide any more */
-  n->doc[i].length = f->length;
-  if (nip_store_piece(n->doc[i].file, n->doc[i].md5, f->length, f->symbol, offset, data, len) != 1) {
+        !strncmp(n->doc[i].md5, f->md5, sizeof(n->doc[i].md5) - 1))
+      doc = &n->doc[i];
+  if (doc == NULL || doc->former)
+    return 1;                   /* no longer a document of the guide, or an old edition */
+  if (f->length > NIP_STORE_FILE) {
+    nip_guide_more(n, "bytes");
+    return 1;
+  }
+  doc->length = f->length;
+  doc->listed = NIP_NOW(n);
+  if (nip_store_piece(doc->file, doc->md5, f->length, f->symbol, offset, data, len) != 1) {
     /* (how far it is, for the log: a round of its carousel takes long) */
-    if ((++n->doc[i].pieces & 0x3f) == 0) {
-      const int tenth = nip_store_have(n->doc[i].file, n->doc[i].md5, f->length) / 100;
-      if (tenth > n->doc[i].told) {
-        n->doc[i].told = tenth;
-        nip_log(n, 7, "nip: %d %% of the guide %s", tenth * 10, nip_tail(n->doc[i].file));
+    if ((++doc->pieces & 0x3f) == 0) {
+      const int tenth = nip_store_have(doc->file, doc->md5, f->length) / 100;
+      if (tenth > doc->told) {
+        doc->told = tenth;
+        nip_log(n, 7, "nip: %d %% of the guide %s", tenth * 10, nip_tail(doc->file));
       }
     }
     return 0;
   }
-  nip_guide_try(n, &n->doc[i]);
+  doc->whole = 1;
   return 1;
 }
 
@@ -3923,7 +4117,9 @@ nip_destroy ( nip_t *n )
     free(n->pending[i].data);
   mp4_track_clear(&n->trk[0].mp4);
   mp4_track_clear(&n->trk[1].mp4);
-  nip_guide_clear(&n->guide);
+  for (i = 0; i < n->ndocs; i++)
+    nip_guide_clear(&n->doc[i].guide);
+  free(n->doc);
   nip_eit_clear(&n->eit);
   free(n->logo);
   free(n->notes);
