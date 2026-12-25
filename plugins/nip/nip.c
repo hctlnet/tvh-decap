@@ -527,8 +527,9 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
     p += 4;
     for (e = p; e + 3 <= doc.end && memcmp(e, "-->", 3); e++)
       ;
+    /* (this comment does not end, so none behind it does either) */
     if (e + 3 > doc.end)
-      continue;
+      break;
     while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
       p++;
     while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
