@@ -180,7 +180,10 @@ hls_master ( const char *txt, size_t n, const char *url, hls_master_t *m )
   const char *end = txt + n;
   char line[2048];
   char v[HLS_URL];
-  hls_variant_t *var = NULL;
+  hls_variant_t var;
+  int have = 0;
+  int low;
+  int i;
   hls_audio_t *a;
 
   memset(m, 0, sizeof(*m));
@@ -195,22 +198,28 @@ hls_master ( const char *txt, size_t n, const char *url, hls_master_t *m )
       hls_attr(line, "LANGUAGE", a->lang, sizeof(a->lang));
       a->dflt = hls_attr(line, "DEFAULT", v, sizeof(v)) && !strcmp(v, "YES");
     } else if (!strncmp(line, "#EXT-X-STREAM-INF:", 18)) {
-      var = NULL;
-      if (m->nvariants == HLS_VARIANTS)
-        continue;
-      var = &m->variant[m->nvariants];
-      memset(var, 0, sizeof(*var));
+      have = 1;
+      memset(&var, 0, sizeof(var));
       if (hls_attr(line, "BANDWIDTH", v, sizeof(v)))
-        var->bandwidth = (uint32_t)strtoul(v, NULL, 10);
+        var.bandwidth = (uint32_t)strtoul(v, NULL, 10);
       if (hls_attr(line, "RESOLUTION", v, sizeof(v)))
-        sscanf(v, "%dx%d", &var->width, &var->height);
-      hls_attr(line, "AUDIO", var->audio, sizeof(var->audio));
-      hls_attr(line, "CODECS", var->codecs, sizeof(var->codecs));
-    } else if (line[0] != '#' && line[0] != '\0' && var != NULL) {
+        sscanf(v, "%dx%d", &var.width, &var.height);
+      hls_attr(line, "AUDIO", var.audio, sizeof(var.audio));
+      hls_attr(line, "CODECS", var.codecs, sizeof(var.codecs));
+    } else if (line[0] != '#' && line[0] != '\0' && have) {
       /* the address of the variant: the line after its tag */
-      hls_resolve(url, line, var->url, sizeof(var->url));
-      m->nvariants++;
-      var = NULL;
+      hls_resolve(url, line, var.url, sizeof(var.url));
+      have = 0;
+      if (m->nvariants < HLS_VARIANTS) {
+        m->variant[m->nvariants++] = var;
+        continue;
+      }
+      /* (more than there is room for: the one with the lowest rate goes) */
+      for (i = 1, low = 0; i < HLS_VARIANTS; i++)
+        if (m->variant[i].bandwidth < m->variant[low].bandwidth)
+          low = i;
+      if (m->variant[low].bandwidth < var.bandwidth)
+        m->variant[low] = var;
     }
   }
 }
@@ -224,6 +233,8 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
   char v[HLS_URL];
   uint64_t seq = 0;
   uint32_t ms = 0;
+  int encrypted = 0;
+  int begun = 0;
   double d;
   hls_segment_t *s;
   size_t skip = 0;
@@ -238,18 +249,22 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
   skip = skip > HLS_SEGMENTS ? skip - HLS_SEGMENTS : 0;
   while (hls_line(&p, end, line, sizeof(line))) {
     if (!strncmp(line, "#EXT-X-MEDIA-SEQUENCE:", 22)) {
-      seq = strtoull(line + 22, NULL, 10);
+      /* (it gives the number of the first segment and comes once, before it) */
+      if (!begun)
+        seq = strtoull(line + 22, NULL, 10);
     } else if (!strncmp(line, "#EXT-X-MAP:", 11)) {
       if (hls_attr(line, "URI", v, sizeof(v)))
         hls_resolve(url, v, m->map, sizeof(m->map));
     } else if (!strncmp(line, "#EXT-X-KEY:", 11)) {
-      if (hls_attr(line, "METHOD", v, sizeof(v)) && strcmp(v, "NONE"))
-        m->encrypted = 1;
+      /* (it applies to the segments after it, up to the next such tag) */
+      if (hls_attr(line, "METHOD", v, sizeof(v)))
+        encrypted = strcmp(v, "NONE") != 0;
     } else if (!strncmp(line, "#EXTINF:", 8)) {
       /* (a duration that is none - below 0, beyond what the number holds: 0) */
       d = strtod(line + 8, NULL);
       ms = d > 0 && d < 4e6 ? (uint32_t)(d * 1000.0 + 0.5) : 0;
     } else if (line[0] != '#' && line[0] != '\0') {
+      begun = 1;
       if (skip > 0) {
         skip--;
         seq++;
@@ -258,8 +273,9 @@ hls_media ( const char *txt, size_t n, const char *url, hls_media_t *m )
       }
       s = &m->segment[m->nsegments++];
       hls_resolve(url, line, s->url, sizeof(s->url));
-      s->seq = seq++;
+      s->seq = (int64_t)(seq++ & (uint64_t)HLS_NUMBER);
       s->ms = ms;
+      s->encrypted = encrypted;
       ms = 0;
     }
   }

@@ -23,10 +23,11 @@
 #include <stdint.h>
 
 /*
- * The content guide of a DVB-NIP stream for one service: the schedule of a
- * TV-Anytime document (ETSI TS 102 822-3-1 as DVB-I profiles it) read into
- * events, and those written as the sections of an EIT schedule
- * (EN 300 468), which is how a transport stream carries a guide.
+ * The content guide of a DVB-NIP stream for one service: the schedules of
+ * its TV-Anytime documents (ETSI TS 102 822-3-1 as DVB-I profiles it) read
+ * into events. Those of all documents are put together and written as the
+ * sections of an EIT schedule (EN 300 468), which is how a transport stream
+ * carries a guide.
  */
 
 #define NIP_GUIDE_LANGS 4   /* languages a programme is described in, at most */
@@ -50,23 +51,40 @@ typedef struct nip_prog {
 } nip_prog_t;
 
 typedef struct nip_event {
-  int64_t  start;         /* seconds since 1970, UTC */
-  uint32_t duration;      /* seconds */
-  int      prog;
+  int64_t           start;      /* seconds since 1970, UTC */
+  uint32_t          duration;   /* seconds */
+  const nip_prog_t *prog;       /* of the document it is from */
 } nip_event_t;
 
+/* what a document says of a service */
 typedef struct nip_guide {
   nip_event_t *ev;        /* in the order of their start, no two of one start */
   int          nev;
   nip_prog_t  *prog;
   int          nprog;
+  size_t       bytes;     /* the memory all of it takes */
 } nip_guide_t;
 
-/* the events of a service of a document are added to a guide (which starts
- * as zeroes): service is its id in the schedules, the serviceIDRef. Returns
- * how many events were added; -1 without memory */
-int nip_guide_add ( nip_guide_t *g, const char *xml, size_t len, const char *service );
+/* reads the events of a service from a document into g, which must be empty
+ * (all zeroes). service is its id in the schedules, the serviceIDRef. Returns
+ * how many there are; -1: no memory */
+int nip_guide_read ( nip_guide_t *g, const char *xml, size_t len, const char *service );
 void nip_guide_clear ( nip_guide_t *g );
+
+/* the events of several documents in one schedule. They point into the
+ * documents, so the schedule is made again when one of those changes */
+typedef struct nip_schedule {
+  nip_event_t *ev;        /* in the order of their start */
+  int          nev;
+  int          untold;    /* left out: of a programme its document does not describe, or without a title */
+} nip_schedule_t;
+
+/* adds the events of a document to those of the documents added before, which
+ * are newer. An event that overlaps one of theirs is left out, as the newer
+ * document counts, and so is one that ended before today (days since 1970,
+ * UTC). 0: no memory */
+int nip_schedule_add ( nip_schedule_t *s, const nip_guide_t *g, int64_t today );
+void nip_schedule_clear ( nip_schedule_t *s );
 
 /* the sections of a transport stream */
 typedef struct nip_eit {
@@ -80,10 +98,10 @@ typedef struct nip_eit {
   int       version;      /* it goes on when they change (kept from one build to the next) */
 } nip_eit_t;
 
-/* the guide as EIT schedule sections of the actual transport stream, from
+/* the schedule as sections of the EIT of the actual transport stream, from
  * today on (days since 1970, UTC: its midnight is the start of the first
  * segment, events that ended before are left out); 0 without memory */
-int nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid, int64_t today,
+int nip_eit_build ( const nip_schedule_t *s, uint16_t sid, uint16_t tsid, uint16_t onid, int64_t today,
                     nip_eit_t *e );
 void nip_eit_clear ( nip_eit_t *e );
 

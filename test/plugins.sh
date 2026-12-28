@@ -453,7 +453,7 @@ $NIP $T/nip-sa.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2a.ts 2> $T/nip2a.err
 ok "nip: an audio rendition at the address of the variant is in its segments: video alone goes out" "$? / $(python3 test/tsinfo.py $T/nip2a.ts pes)" "0 / 0x100: 50 units, first pts 1080000, h264"
 python3 test/mknip.py $T/nip-ss.ts 600 same-segments
 $NIP $T/nip-ss.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2b.ts 2> $T/nip2b.err
-ok "nip: ... and an audio playlist that lists the segments of the video has no audio of its own" "$? / $(python3 test/tsinfo.py $T/nip2b.ts pes) / $(told nip $T/nip2b.err)" "0 / 0x100: 25 units, first pts 1080000, h264 / 413 in, 30 out, 1 lost, 0 errors, 0 resyncs"
+ok "nip: ... and an audio playlist that lists the segments of the video has no audio of its own" "$? / $(python3 test/tsinfo.py $T/nip2b.ts pes) / $(told nip $T/nip2b.err)" "0 / 0x100: 50 units, first pts 1080000, h264 / 413 in, 60 out, 0 lost, 0 errors, 0 resyncs"
 python3 test/mknip.py $T/nip-er.ts 600 empty-run
 $NIP $T/nip-er.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nip2c.ts 2> $T/nip2c.err
 ok "nip: a run of samples that have no size gives nothing, whatever its count: the other segments go out" "$? / $(python3 test/tsinfo.py $T/nip2c.ts pes)" "0 / 0x100: 25 units, first pts 1170000, h264; 0x101: 94 units, first pts 1080480, adts"
@@ -556,6 +556,65 @@ $NIP $T/nip-reps.ts mpe pid=600 nip 225.0.0.1:5002 > /dev/null 2> $T/nipv.err
 python3 test/mknip.py $T/nip-cenc.ts 600 dash-both cenc dash-first
 $NIP $T/nip-cenc.ts mpe pid=600 nip 225.0.0.1:5002 > $T/nipc.ts 2> $T/nipc.err
 ok "nip: a DASH of many representations, or an encrypted one, that is seen first does not take the place of HLS" "$(grep -oE ", (HLS|DASH) variant" $T/nipv.err | tail -1 | grep -oE "HLS|DASH") $(grep -oE ", (HLS|DASH) variant" $T/nipc.err | tail -1 | grep -oE "HLS|DASH") / $(python3 test/tsinfo.py $T/nipc.ts pes)" "HLS HLS / 0x100: 50 units, first pts 1080000, h264; 0x101: 94 units, first pts 1080480, adts"
+# nip: streams of a service with one irregularity each (test/mknipcase.py), seen from other senders or allowed by the
+# standards. The checks compare the segments that come out, what is lost, and what the log says
+irr() { python3 test/mknipcase.py $T/irr.ts 600 $1 && $NIP $T/irr.ts mpe pid=600 nip 225.0.0.1:5001 > $T/irr.out 2> $T/irr.err; }
+came() { python3 test/tsinfo.py $T/irr.out marks | tail -1; }
+gaps() { python3 test/tsinfo.py $T/irr.out marks | grep -c "continuity error on PID 0x101"; }
+es() { python3 test/tsinfo.py $T/irr.out es | grep -v "continuity error" | sed 's/: stream id /:/; s/ units, / /; s/ shown before they are decoded, / /; s/ breaks//' | tr '\n' '|'; }
+lost() { told nip $T/irr.err | sed 's/^[0-9]* in, [0-9]* out, //; s/, 0 resyncs$//'; }
+says() { grep -c "nip: .*$1" $T/irr.err; }
+irr own-restart
+ok "nip: a variant that counts from 0 again, while the other one goes on, is taken again" "$(came) / $(lost) / $(says "its presentation started anew")" "3:40 4:40 5:5 7:40 8:40 9:40 10:40 11:40 12:40 13:40 / 0 lost, 0 errors / 1"
+irr empty-list
+ok "nip: a presentation that starts anew with an empty playlist goes on with its first segment" "$(came) / $(gaps) $(says "its presentation started anew")" "3:40 4:40 6:40 7:40 8:40 9:40 10:40 11:40 12:40 13:40 / 1 1"
+irr step-back
+ok "nip: a sender that goes on with numbers that are in the list of the one before is a new start, too" "$(came) / $(gaps) $(says "its presentation started anew")" "3:40 4:40 5:40 6:40 7:40 8:40 10:40 11:40 12:40 13:40 14:40 15:40 16:40 17:40 18:40 / 1 1"
+irr key
+ok "nip: segments that are encrypted for a while leave one gap, and those after them go out again" "$(came) / $(gaps) $(lost) / $(says "is encrypted (EXT-X-KEY): nothing is made of it") $(says "is not encrypted any more")" "3:40 4:40 5:40 10:40 11:40 12:40 13:40 / 1 0 lost, 0 errors / 1 1"
+irr in-turn
+ok "nip: segments whose file names are used again are new ones" "$(came | wc -w) $(gaps) / $(lost)" "37 0 / 0 lost, 0 errors"
+irr many
+ok "nip: of ten variants the one of the highest rate is taken, though its playlist comes last" "$(came)" "3:40 4:40 5:40 6:40 7:40 8:40 9:40"
+irr late-variant
+ok "nip: a service whose highest variant sends nothing yet begins with the next one and changes over later" "$(came) / $(gaps) $(lost)" "2:5 3:5 4:5 5:5 6:5 7:5 8:5 9:5 10:40 11:40 12:40 13:40 14:40 15:40 16:40 17:40 18:40 / 0 0 lost, 0 errors"
+irr renamed
+ok "nip: when the master playlist gives the variants other addresses, the service goes on there" "$(came) / $(says "its variant is not sent any more")" "3:40 4:40 5:40 6:40 12:40 13:40 14:40 15:40 / 1"
+irr ts-audio
+ok "nip: audio in transport stream segments of its own is not put in, and the log says so once" "$(came) / $(says "it has audio in transport stream segments of its own")" "3:40 4:40 5:40 6:40 7:40 8:40 9:40 / 1"
+# (of the PES: the stream id, the units, those shown before they are decoded, the breaks in time, the parameter sets)
+irr b-pictures
+ok "nip: no picture is shown before it is decoded, whatever the fragments say of it" "$(es)" "0x100:e0, 175 0 0, sps 42c01eaa|0x101:c0, 329 0 0|"
+irr new-init
+ok "nip: a new initialisation segment under an old name is read again: new parameter sets, and times in its scale" "$(es) / $(lost)" "0x100:e0, 250 0 1, sps 42c01eaa 640028bb|0x101:c0, 470 0 1| / 0 lost, 0 errors"
+irr codecs
+ok "nip: a variant whose sound cannot be read ranks below one of a lower rate whose sound can" "$(es) / $(says "HLS variant 640x360 1.5 Mbit/s of 2")" "0x100:e0, 175 0 0, sps 42c01eaa|0x101:c0, 329 0 0| / 1"
+irr radio
+ok "nip: a service without a picture has the stream id of audio" "$(es)" "0x100:c0, 329 0 0|"
+irr beside
+ok "nip: the segments of variants that are not taken are not lost, also when they lie beside the others" "$(es) / $(lost)" "0x100:e0, 525 0 0, sps 42c01eaa|0x101:c0, 987 0 0| / 0 lost, 0 errors"
+irr audio-count
+ok "nip: audio that numbers its segments differently goes with the video of the same time" "$(es) / $(lost)" "0x100:e0, 175 0 0, sps 42c01eaa|0x101:c0, 329 0 0| / 0 lost, 0 errors"
+irr mp4-names
+ok "nip: a segment is what its playlist says, whatever its name ends with" "$(es)" "0x100:e0, 175 0 0, sps 42c01eaa|0x101:c0, 329 0 0|"
+irr mp4-lose
+ok "nip: a fragment that does not come whole is one gap, which the counters show" "$(es) / $(gaps) $(lost)" "0x100:e0, 250 0 1, sps 42c01eaa|0x101:c0, 470 0 1| / 1 1 lost, 0 errors"
+irr one-file
+ok "nip: video and audio in one file both go out" "$(es)" "0x100:e0, 175 0 0, sps 42c01eaa|0x101:c0, 329 0 0|"
+irr dash-anew
+ok "nip: DASH numbers that begin anew are noticed, also when another representation shows it first" "$(es) / $(says "its presentation started anew")" "0x100:e0, 450 0 1, sps 42c01eaa| / 1"
+# (the guide, one line for each version of its sections: the day from today, the time and the name of an event)
+titles() { python3 test/tsinfo.py $T/irr.out titles | tr '\n' '|'; }
+irr guide-days
+ok "nip: a guide of several documents, which come at the same time, is one schedule" "$(titles) / $(says "One: guide of 21 events in 56 sections")" "version 1: $(for d in 0 1 2 3 4 5 6; do for h in 20 21 22; do echo -n "$d $h:00 Day $d at $h, "; done; done | sed 's/, $//')| / 1"
+irr guide-edition
+ok "nip: another edition of a document takes the place of the old one when it has come whole, not before" "$(titles)" "version 1: 0 20:00 Day 0 at 20, 0 21:00 Day 0 at 21, 0 22:00 Day 0 at 22, 1 20:00 Day 1 at 20, 1 21:00 Day 1 at 21, 1 22:00 Day 1 at 22|version 2: 0 20:00 New 20, 0 22:00 New 22, 1 20:00 Day 1 at 20, 1 21:00 Day 1 at 21, 1 22:00 Day 1 at 22|"
+irr guide-overlap
+ok "nip: where two documents differ about the same hours the newer one counts, unless it has no titles for them" "$(titles)" "version 1: 0 18:00 Old 18, 0 19:00 Old 19, 0 20:00 Old 20, 0 21:00 Old 21, 0 22:00 Old 22|version 2: 0 18:00 Old 18, 0 19:00 New 19, 0 20:00 New 20, 0 22:00 Old 22|"
+irr guide-exchange
+ok "nip: a document put together from two editions cannot be unpacked: it is collected anew, and the log says so" "$(titles) / $(says "came whole and cannot be unpacked: it is collected anew")" "version 1: 0 20:00 New 20, 0 21:00 New 21, 0 22:00 New 22| / 1"
+irr guide-cut
+ok "nip: a document that is cut in another way from some point on still comes whole" "$(titles)" "version 1: 0 20:00 Day 20, 0 21:00 Day 21, 0 22:00 Day 22|"
 ok "nip: a format that is neither hls nor dash is refused" "$($NIP $T/nip-both.ts mpe pid=600 nip "225.0.0.1:5002;format=mp4" 2>&1 >/dev/null | grep -c "does not open at")" "1"
 ok "nip: an address that is no group and port is refused" "$($NIP $T/nip.ts mpe pid=600 nip nonsense 2>&1 >/dev/null | grep -c "the stage 'nip' does not open at 'nonsense'")" "1"
 rm -rf $T; exit $rc

@@ -39,25 +39,34 @@
 
 #define NIP_SESSIONS     64               /* media sessions of a stream */
 #define NIP_SERVICES     256              /* entries of the service lists */
-#define NIP_MASTERS      32               /* presentations of a stream */
-#define NIP_SESSION_MEDIA 6               /* media playlists of a session (besides them: the
+#define NIP_MASTERS      64               /* presentations of a stream */
+#define NIP_SESSION_MEDIA (HLS_VARIANTS + 8)      /* media playlists of a session (besides them: the
                                            * representations of DASH) */
-#define NIP_PENDING      40               /* segments held until their turn ... */
+#define NIP_PENDING      96               /* segments held until their turn ... */
 #define NIP_PENDING_BYTES (256u << 20)    /* ... and their bytes at most */
 #define NIP_BYTES        (96u << 20)      /* the files collected at once */
 #define NIP_PLAYLIST     (1u << 20)       /* a playlist at most */
 #define NIP_LIST         (4u << 20)       /* a service list at most */
 #define NIP_SEGMENT      (48u << 20)      /* a segment at most */
 #define NIP_AUS          (1 << 16)        /* access units of a segment at most */
-#define NIP_GUIDES       4                /* documents of a content guide */
+#define NIP_GUIDES       64               /* addresses of a content guide, each of a document or a directory */
+#define NIP_GUIDE_FILES  256              /* the documents of it that are kept ... */
+#define NIP_GUIDE_BYTES  (32u << 20)      /* ... and what they say of the service, at most */
+#define NIP_GUIDE_ONCE   (4u << 20)       /* the bytes of documents read before a segment of the service: the
+                                           * rest waits for the next segment */
 #define NIP_NOTES        64               /* manifests the service information says something of */
 #define NIP_DONE         64               /* segments remembered as done */
-#define NIP_RETAKES      8                /* times a variant of a higher rate takes the place of the one
-                                           * taken, before the service starts */
+#define NIP_RETAKES      HLS_VARIANTS     /* times a variant of a higher rate takes the place of the one
+                                           * taken, before the service starts: once for each of them */
 #define NIP_CARRIERS     64               /* carriers of the network information told */
 #define NIP_STALE        88               /* thousands of datagrams (1024) after which a segment that did not
                                            * come whole, or that no list has, is given up: half a minute
                                            * of a stream of 24 Mbit/s */
+#define NIP_NEWS         3                /* when a playlist has gone on this often while nothing went out,
+                                           * the service no longer waits for another one */
+#define NIP_ELSEWHERE    (60 * 90000)     /* times this far apart (90 kHz) belong to two presentations */
+#define NIP_UNREADABLE   16               /* renditions remembered because something in their initialisation
+                                           * segment was not known */
 #define NIP_KIND(tag)    ((int)((intptr_t)(tag) & 0xff))        /* what a file is taken for ... */
 #define NIP_SINCE(tag)   ((uint64_t)((intptr_t)(tag) >> 8))     /* ... and since when (NIP_NOW) */
 #define NIP_NOW(n)       ((n)->datagrams >> 10)
@@ -69,11 +78,16 @@
 #define NIP_PID_AUDIO    0x0101
 #define NIP_TS_OFFSET    (10 * 90000ULL)  /* added to every time: room for the PCR below it */
 #define NIP_PCR_LEAD     63000            /* the PCR is that far before the decoding time (0.7 s) */
+#define NIP_REORDER      45000            /* the longest time by which a picture is shown before its
+                                           * fragment has it decoded (0.5 s) */
+#define NIP_GROWTH(len)  (4 * (uint64_t)(len) + (1u << 20))     /* the most bytes of transport stream that
+                                           * a segment of len bytes may become: every access unit takes at
+                                           * least one packet, and there are a few thousand of them */
 #define NIP_TABLES_EVERY 45000            /* PAT and PMT twice a second */
 
 /* what a file is taken for (the tag of flute_file_t) */
-enum { NIP_F_PLAYLIST = 1, NIP_F_LIST, NIP_F_SEGMENT, NIP_F_INIT, NIP_F_INIT2, NIP_F_LOGO,
-       NIP_F_GUIDES, NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF, NIP_F_USD };
+enum { NIP_F_PLAYLIST = 1, NIP_F_LIST, NIP_F_SEGMENT, NIP_F_INIT, NIP_F_LOGO, NIP_F_GUIDES,
+       NIP_F_GUIDE, NIP_F_SIF, NIP_F_NIF, NIP_F_USD };
 
 /* a service of the service list */
 typedef struct nip_service {
@@ -96,24 +110,36 @@ typedef struct nip_note {
   uint32_t file;                /* a service description: the file it is from (a sum of its address) */
 } nip_note_t;
 
-/* a document of the content guide (the stream names them) */
+/* a document of the content guide, and what it says of the service. When
+ * another edition of it is sent, that one is collected, and the events of
+ * the old one stay until the new one has been read */
 typedef struct nip_guide_doc {
-  char     url[HLS_URL];        /* as the stream names it: the address of a document, or the directory
-                                 * its documents are in */
-  char     file[HLS_URL];       /* the document that is sent now */
-  char     md5[48];             /* as its file table has it; with the length: which file it is */
-  uint64_t length;              /* 0: no table listed it yet */
-  int      packed;
-  int      read;                /* its events are in the guide */
-  int      told;                /* how much of it was said to be here, in tenths */
-  uint32_t pieces;              /* that came, to say it now and then */
+  char        file[HLS_URL];
+  char        md5[48];          /* as its file table has it; with the length: which edition it is */
+  uint64_t    length;           /* 0: the table does not say it, and no piece of it came yet */
+  uint32_t    toi;
+  int         packed;
+  int         whole;            /* all of it is here */
+  int         broken;           /* the log already says that it came whole and cannot be unpacked */
+  int         former;           /* the stream no longer names it: its events stay until another one was read */
+  int         told;             /* how much of it was said to be here, in tenths */
+  uint32_t    pieces;           /* that came, to say it now and then */
+  uint64_t    listed;           /* when a table listed it, or a piece of it came (NIP_NOW) */
+  uint64_t    edition;          /* the datagram with which this edition was first listed: the newer
+                                 * the document, the higher it is */
+  uint64_t    read;             /* the edition its events are of, 0 none */
+  nip_guide_t guide;            /* its events */
 } nip_guide_doc_t;
 
 /* a media playlist with segments that came in a session */
 typedef struct nip_seen {
   char    url[HLS_URL];
-  uint8_t fmp4;                 /* ... with an initialisation segment */
-  uint8_t encrypted;            /* ... whose segments are encrypted */
+  uint8_t dash;                 /* it is of a representation of DASH */
+  uint8_t fmp4;                 /* its segments are MP4 fragments ... */
+  uint8_t packed;               /* ... or sound without a container */
+  uint8_t encrypted;            /* its newest segment is encrypted */
+  int     went;                 /* how often it went on since a playlist of the service last did */
+  int64_t last;                 /* the number of its newest segment */
 } nip_seen_t;
 
 /* a FLUTE session that carries the segments of a presentation, with the
@@ -127,28 +153,38 @@ typedef struct nip_session {
   int        ndash;             /* ... how many of them are of DASH */
 } nip_session_t;
 
+/* Which file of the stream something came as. Every edition of a table
+ * lists its files again, and a name may later belong to another file: a
+ * sender that starts anew uses its names again, and some use a few names in
+ * turn. */
+typedef struct nip_id {
+  uint32_t group;
+  uint16_t port;
+  uint32_t tsi;
+  uint32_t toi;
+  uint64_t length;              /* 0: the table did not say it */
+  char     md5[32];             /* "": likewise */
+} nip_id_t;
+
 #define NIP_REP_PAST (2 * HLS_SEGMENTS)
 
 /* the segments of a representation of DASH that the file tables told, with
  * the file each one is */
 typedef struct nip_rep {
   hls_media_t media;
-  struct nip_rep_file {
-    uint32_t toi;
-    uint64_t length;            /* 0 the table did not say it */
-    char     md5[32];           /* "" likewise */
-  }           file[HLS_SEGMENTS];
+  nip_id_t    file[HLS_SEGMENTS];
   /* The segments older than the list that a table listed most recently. A
    * sender may list more segments than the list holds, and lists them again
    * with every table. */
   struct nip_rep_past {
-    uint64_t            seq;
-    struct nip_rep_file file;
+    int64_t  seq;
+    nip_id_t file;
   }           past[NIP_REP_PAST];
   int         npast;
   int         pastpos;          /* where the next one is written */
-  uint64_t    back;             /* the segment last told that is before the newest one ... */
+  int64_t     back;             /* the segment last told that is before the newest one ... */
   int         nback;            /* ... and how many such came one after the other */
+  int         anew;             /* the numbers of the presentation began anew since its last segment */
 } nip_rep_t;
 
 /* a presentation: its master playlist - or its MPD, whose representations
@@ -160,6 +196,7 @@ typedef struct nip_master {
   hls_master_t master;
   uint32_t     told;            /* a probe: what was told of it (a sum of that), 0 nothing yet */
   int          at;              /* ... and at which session (its place + 1), 0 none yet */
+  uint64_t     since;           /* when its last edition came (NIP_NOW) */
   dash_mpd_t  *dash;            /* of DASH: what the MPD says, NULL a master playlist */
   nip_rep_t   *rep[DASH_REPS];  /* ... the segments of each representation, NULL none yet */
 } nip_master_t;
@@ -170,35 +207,61 @@ typedef struct nip_pending {
   uint8_t *data;
   size_t   len;
   uint64_t since;               /* when it came (NIP_NOW) */
+  nip_id_t id;
+  uint32_t sum;                 /* of its bytes */
+  int      again;               /* another file of this name went out before */
 } nip_pending_t;
 
-/* a rendition of the service: its media playlist, and for MP4 fragments
- * what its initialisation segment says */
+/* A media playlist of the service: that of the variant taken, of its sound, or
+ * of another variant. Playlists need not count alike (RFC 8216: the number of
+ * a segment says nothing about its content). How far the numbers of a playlist
+ * are ahead of those the service counts by is learnt from a segment that
+ * starts at the same time as one of the service. Until then its numbers say
+ * nothing. */
+typedef struct nip_list {
+  char        url[HLS_URL];     /* "": the service has none in this place */
+  hls_media_t media;            /* its last edition that had segments (no segments: none came yet) */
+  int64_t     back;             /* the last number of an edition that ended before that one, -1 none */
+  int         mapped;           /* how it counts is known ... */
+  int64_t     shift;            /* ... its numbers less this are those of the service */
+  int         news;             /* times it went on since a segment of the service went out */
+  int         encrypted;        /* its newest segment is encrypted, and the log says so */
+} nip_list_t;
+
+/* a stream of the service, the picture (or all of a transport stream) or the
+ * sound: its media playlist, and for MP4 fragments what its initialisation
+ * segment says */
 typedef struct nip_track {
-  char        url[HLS_URL];
-  hls_media_t media;
-  int         have;             /* its playlist was read, with segments */
+  nip_list_t  list;
   char        init_url[HLS_URL];
   mp4_track_t mp4;
   int         have_init;
+  nip_id_t    init_id;          /* the file that was read for it ... */
+  uint32_t    init_sum;         /* ... and a sum of its bytes, 0: none was read */
+  int         init_next;        /* the presentation began anew, or a table listed another file under
+                                 * that name: what was read may be out of date */
+  int         gap;              /* its next packet does not follow the last one */
   ts_pes_t    pes;
   char        lang[4];
+  uint64_t    lead;             /* how much earlier than its fragments say it is decoded (90 kHz) */
+  uint64_t    dts;              /* the last decoding time that went out, ... */
+  int         have_dts;         /* ... when one did */
 } nip_track_t;
 
 /* another variant of the presentation: a segment of it goes out when the
- * one of the variant taken does not come. Variants need not count alike
- * (RFC 8216): how far its numbers are ahead of those of the variant taken
- * is learnt from a segment of it that starts with one that went out
- * (nip_alt_map); until then its numbers say nothing */
+ * one of the variant taken does not come */
 typedef struct nip_alt {
-  char        url[HLS_URL];     /* its media playlist */
-  hls_media_t media;
-  int         have;
-  int         width;
-  int         height;
-  int         mapped;           /* how it counts is known: */
-  uint64_t    shift;            /* ... its numbers less this are those of the variant taken */
+  nip_list_t list;
+  int        width;
+  int        height;
 } nip_alt_t;
+
+/* a segment that went out */
+typedef struct nip_done {
+  uint32_t url;                 /* its address (a sum of it) */
+  nip_id_t id;
+  uint32_t sum;                 /* of its bytes */
+} nip_done_t;
 
 /* an access unit of a segment of MP4 fragments, for the order they go out in */
 typedef struct nip_au {
@@ -242,23 +305,33 @@ struct nip {
   nip_session_t *me;
   int            master;        /* its presentation among the masters, -1: none yet */
   char           pres_url[HLS_URL];     /* the manifest it is known by: its master playlist */
-  int            encrypted;     /* its segments are: nothing is made of it */
-  nip_track_t    trk[2];        /* the variant (video, or all of a TS), its audio rendition */
-  uint64_t       next_seq;      /* the segment that goes out next */
+  char           group_id[64];  /* the group of audio renditions of the variant taken, "" none */
+  int            fmp4;          /* its segments are MP4 fragments, not those of a transport stream */
+  nip_track_t    trk[2];        /* the variant (the picture, or all of a TS), its audio rendition */
+  int64_t        next_seq;      /* the number of the segment that goes out next */
   int            started;
   int            retaken;       /* times another variant took the place of the one taken */
+  int            apart;         /* the log says that its audio is in transport stream segments of its own */
+  struct {
+    uint32_t url;               /* its media playlist (a sum of the address) */
+    int      rank;              /* how much of it can be used (nip_rank) */
+  }              unreadable[NIP_UNREADABLE];
+  int            nunreadable;
   nip_pending_t  pending[NIP_PENDING];
   int            npending;
-  /* segments of a TS: the other variants (by falling rate), which one the
-   * last segment was of (-1: the one taken), when the last one started and
-   * how long it is (for the one after it), and the continuity counters of
-   * what went out - each variant counts for itself */
-  nip_alt_t     *alt;
-  int            nalt;
-  int            alt_now;
+  int            gap;           /* what goes out next does not follow what went out last */
+  /* the last segment that went out: when it started (90 kHz) and how long
+   * it is, for the one after it */
   int            have_last;
   uint64_t       last_pts;
   uint32_t       last_ms;
+  /* segments of a TS: the other variants (by falling rate), which playlist
+   * (nip_list) the last segment was of, and the continuity counters of what
+   * went out - each variant counts for itself */
+  nip_alt_t     *alt;
+  int            nalt;
+  int            from;
+  int            odd;           /* the log says that a segment is no transport stream */
   uint8_t        cc[8192];
   uint8_t        cc_seen[1024];
   /* MP4 fragments into a TS */
@@ -273,6 +346,7 @@ struct nip {
   uint32_t       pmt_said;      /* of what the last PMT said: its version changes with that */
   uint64_t       tables_at;     /* (90 kHz) when PAT and PMT went out last */
   int            tables_any;
+  int            cut;           /* the log says that a segment became too large */
   /* the service as its transport stream names it */
   int            have_ids;
   uint16_t       tsid;
@@ -286,19 +360,23 @@ struct nip {
   int            logo_told;     /* how often */
   uint64_t       logo_again;    /* the segment at which it is told once more */
   uint64_t       segments;      /* that went out */
-  /* the segments that went out, or were given up: one of them is not taken
-   * again when a table lists it once more (their addresses, hashed) */
-  uint32_t       done[NIP_DONE];
+  /* the segments that went out: one of them is not taken again when a
+   * table lists it once more */
+  nip_done_t     done[NIP_DONE];
   int            ndone;
   int            donepos;
   uint8_t        sdt_cc;
   uint8_t        sdt_version;
   uint32_t       sdt_said;      /* of what the last SDT said: its version changes with that */
   /* its guide */
-  nip_guide_doc_t doc[NIP_GUIDES];
+  char           guide_url[NIP_GUIDES][HLS_URL];
+  int            nguide_urls;
+  nip_guide_doc_t *doc;         /* grows as documents are found, up to NIP_GUIDE_FILES */
   int            ndocs;
+  int            docs_max;
+  size_t         guide_bytes;   /* what they say of the service, together */
+  int            guide_told;    /* the log says that not all of the guide is kept */
   char           guide_ref[160];
-  nip_guide_t    guide;
   nip_eit_t      eit;
   int            eit_stale;     /* the guide changed: its sections are made anew */
   int64_t        eit_day;       /* ... from this day on (since 1970, UTC): anew with the next one */
@@ -382,21 +460,47 @@ nip_session ( nip_t *n, uint32_t group, uint16_t port, int create )
   return &n->sessions[n->nsessions++];
 }
 
+static void
+nip_master_clear ( nip_master_t *m )
+{
+  int i;
+
+  free(m->dash);
+  for (i = 0; i < DASH_REPS; i++)
+    free(m->rep[i]);
+  memset(m, 0, sizeof(*m));
+}
+
+/* The presentation of a manifest. When there is no room for another one,
+ * the one whose manifest has not come for the longest time makes room: a
+ * sender may go on giving its manifests new names. */
 static nip_master_t *
 nip_master ( nip_t *n, const char *url, int create )
 {
+  nip_master_t *m = NULL;
   int i;
 
   for (i = 0; i < n->nmasters; i++)
     if (nip_same(n->masters[i].url, url))
       return &n->masters[i];
-  if (!create || n->nmasters == NIP_MASTERS)
+  if (!create)
     return NULL;
   if (n->masters == NULL && (n->masters = calloc(NIP_MASTERS, sizeof(*n->masters))) == NULL)
     return NULL;
-  memset(&n->masters[n->nmasters], 0, sizeof(n->masters[0]));
-  nip_copy(n->masters[n->nmasters].url, sizeof(n->masters[0].url), url);
-  return &n->masters[n->nmasters++];
+  if (n->nmasters < NIP_MASTERS) {
+    m = &n->masters[n->nmasters++];
+  } else {
+    for (i = 0; i < n->nmasters; i++)
+      if (i != n->master && n->masters[i].since + NIP_STALE <= NIP_NOW(n) &&
+          (m == NULL || n->masters[i].since < m->since))
+        m = &n->masters[i];
+    if (m == NULL)
+      return NULL;
+  }
+  nip_master_clear(m);
+  nip_copy(m->url, sizeof(m->url), url);
+  m->since = NIP_NOW(n);
+  return m;
 }
 
 /* a media playlist that came in a session */
@@ -411,34 +515,151 @@ nip_seen ( const nip_session_t *s, const char *url )
   return NULL;
 }
 
-/* the variant of a master that is taken: the one of the highest rate whose
- * media playlist came - in the session only (s), or in any (s NULL; *where
- * says which). -1: none of them came */
+static uint32_t
+nip_sum ( const uint8_t *d, size_t len )
+{
+  const uint32_t sum = decap_crc32_mpeg(0xffffffffu, d, len);
+
+  return sum != 0 ? sum : 1;
+}
+
+static uint32_t
+nip_url_sum ( const char *url )
+{
+  const char *t = nip_tail(url);
+
+  return decap_crc32_mpeg(0xffffffffu, (const uint8_t *)t, strlen(t));
+}
+
+/* one of the codecs a manifest names (RFC 6381), l characters: 1 video
+ * that is known here, 2 audio that is, 0 subtitles, -1 anything else */
 static int
-nip_variant ( const nip_t *n, const nip_master_t *m, const nip_session_t *only,
+nip_codec ( const char *c, size_t l )
+{
+  static const char *const video[] = { "avc1", "avc3", "hvc1", "hev1" };
+  static const char *const text[] = { "stpp", "wvtt" };
+  size_t i;
+  long aot;
+
+  if (l < 4)
+    return -1;
+  for (i = 0; i < sizeof(video) / sizeof(video[0]); i++)
+    if (!strncmp(c, video[i], 4) && (l == 4 || c[4] == '.'))
+      return 1;
+  for (i = 0; i < sizeof(text) / sizeof(text[0]); i++)
+    if (!strncmp(c, text[i], 4) && (l == 4 || c[4] == '.'))
+      return 0;
+  if (l > 8 && !strncmp(c, "mp4a.40.", 8)) {
+    aot = strtol(c + 8, NULL, 10);
+    return (aot >= 1 && aot <= 5) || aot == 29 ? 2 : -1;
+  }
+  return -1;
+}
+
+/* How much of a rendition can go into a transport stream, by the codecs its
+ * manifest names: 3 all of it, or the manifest does not say; 2 the picture,
+ * but not its sound; 1 the sound, but not the picture; 0 nothing. */
+static int
+nip_rank ( const char *codecs )
+{
+  int known = 0;
+  int unknown = 0;
+  size_t l;
+  int c;
+
+  for (;; codecs += l) {
+    codecs += strspn(codecs, " ,");
+    if ((l = strcspn(codecs, " ,")) == 0)
+      break;
+    if ((c = nip_codec(codecs, l)) < 0)
+      unknown = 1;
+    else
+      known |= c;
+  }
+  return !unknown ? 3 : (known & 1) ? 2 : (known & 2) ? 1 : 0;
+}
+
+/* ... and by what its initialisation segment said, when that was read */
+static int
+nip_found_rank ( const nip_t *n, const char *url )
+{
+  const uint32_t sum = nip_url_sum(url);
+  int i;
+
+  for (i = 0; i < n->nunreadable; i++)
+    if (n->unreadable[i].url == sum)
+      return n->unreadable[i].rank;
+  return 3;
+}
+
+/* remembers this for the rendition of a playlist; 1: it was not known yet */
+static int
+nip_unreadable ( nip_t *n, const char *url, int rank )
+{
+  const uint32_t sum = nip_url_sum(url);
+  int i;
+
+  for (i = 0; i < n->nunreadable && n->unreadable[i].url != sum; i++)
+    ;
+  if (i < n->nunreadable && n->unreadable[i].rank == rank)
+    return 0;
+  if (i == NIP_UNREADABLE) {
+    memmove(&n->unreadable[0], &n->unreadable[1], sizeof(n->unreadable[0]) * (NIP_UNREADABLE - 1));
+    n->nunreadable--;
+    i--;
+  }
+  if (i == n->nunreadable)
+    n->nunreadable++;
+  n->unreadable[i].url = sum;
+  n->unreadable[i].rank = rank;
+  return 1;
+}
+
+/* The rank of a variant whose playlist came. Segments of a transport stream
+ * go out whatever is in them, MP4 fragments as far as their codecs are known,
+ * and sound without a container not at all. */
+static int
+nip_variant_rank ( const nip_t *n, const hls_variant_t *v, const nip_seen_t *seen )
+{
+  const int found = nip_found_rank(n, v->url);
+  const int said = seen->fmp4 ? nip_rank(v->codecs) : seen->packed ? 0 : 3;
+
+  return said < found ? said : found;
+}
+
+/* the variant of a master that is taken: of those whose media playlist came,
+ * in one session (only) or in any (only NULL; *where says which), the one the
+ * stage can make the most of, and of several such the one with the highest
+ * rate. went: how often its playlist must have gone on since one of the
+ * service did. -1: there is none */
+static int
+nip_variant ( const nip_t *n, const nip_master_t *m, const nip_session_t *only, int went,
               const nip_session_t **where, const nip_seen_t **seen )
 {
+  const hls_variant_t *var = m->master.variant;
   const nip_seen_t *sn;
   int best = -1;
+  int most = -1;
+  int rank;
   int v;
   int i;
 
-  for (v = 0; v < m->master.nvariants; v++) {
-    if (best >= 0 && m->master.variant[v].bandwidth <= m->master.variant[best].bandwidth)
-      continue;
+  for (v = 0; v < m->master.nvariants; v++)
     for (i = 0; i < n->nsessions; i++) {
       if (only != NULL && &n->sessions[i] != only)
         continue;
-      if ((sn = nip_seen(&n->sessions[i], m->master.variant[v].url)) == NULL)
+      if ((sn = nip_seen(&n->sessions[i], var[v].url)) == NULL || sn->went < went)
+        continue;
+      rank = nip_variant_rank(n, &var[v], sn);
+      if (rank < most || (rank == most && var[v].bandwidth <= var[best].bandwidth))
         continue;
       best = v;
+      most = rank;
       if (where != NULL)
         *where = &n->sessions[i];
       if (seen != NULL)
         *seen = sn;
-      break;
     }
-  }
   return best;
 }
 
@@ -452,17 +673,9 @@ nip_twin ( const nip_t *n, const nip_master_t *m, const nip_session_t *s )
 
   for (i = 0; i < n->nmasters; i++)
     if (&n->masters[i] != m && (n->masters[i].dash != NULL) != (m->dash != NULL) &&
-        nip_variant(n, &n->masters[i], s, NULL, NULL) >= 0)
+        nip_variant(n, &n->masters[i], s, 0, NULL, NULL) >= 0)
       return 1;
   return 0;
-}
-
-static uint32_t
-nip_url_sum ( const char *url )
-{
-  const char *t = nip_tail(url);
-
-  return decap_crc32_mpeg(0xffffffffu, (const uint8_t *)t, strlen(t));
 }
 
 static const nip_service_t *
@@ -518,8 +731,9 @@ nip_sif ( nip_t *n, const char *txt, size_t len )
     p += 4;
     for (e = p; e + 3 <= doc.end && memcmp(e, "-->", 3); e++)
       ;
+    /* (this comment does not end, so none behind it does either) */
     if (e + 3 > doc.end)
-      continue;
+      break;
     while (p < e && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
       p++;
     while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
@@ -845,6 +1059,7 @@ static void
 nip_tell ( nip_t *n, nip_master_t *m, const nip_session_t *s, int v, const nip_seen_t *seen, int both )
 {
   const hls_variant_t *var = &m->master.variant[v];
+  const int nothing = nip_variant_rank(n, var, seen) == 0;
   char label[128];
   char info[160];
   char res[32] = "";
@@ -854,19 +1069,20 @@ nip_tell ( nip_t *n, nip_master_t *m, const nip_session_t *s, int v, const nip_s
   if (var->height > 0)
     snprintf(res, sizeof(res), " %dx%d", var->width, var->height);
   snprintf(info, sizeof(info), "%s%s, %.1f Mbit/s, %s%s%s%s", m->dash ? "DASH" : "HLS", res,
-           var->bandwidth / 1e6, seen->fmp4 ? "MP4 fragments" : "TS segments",
-           m->master.nvariants > 1 ? ", more variants" : "", seen->encrypted ? ", encrypted" : "",
+           var->bandwidth / 1e6, seen->fmp4 ? "MP4 fragments" : seen->packed ? "packed audio" : "TS segments",
+           m->master.nvariants > 1 ? ", more variants" : "",
+           seen->encrypted ? ", encrypted" : nothing ? ", not supported" : "",
            both ? (m->dash ? ", also as HLS" : ", also as DASH") : "");
   sum = decap_crc32_mpeg(0xffffffffu, (const uint8_t *)label, strlen(label)) ^
         (uint32_t)(seen->fmp4 | (seen->encrypted << 1) | ((m->master.nvariants > 1) << 2) |
-                   ((m->dash != NULL) << 3) | (both << 4)) ^
+                   ((m->dash != NULL) << 3) | (both << 4) | (seen->packed << 5) | (nothing << 6)) ^
         ((uint32_t)var->height << 8);
   if (sum == 0)
     sum = 1;
   if (sum == m->told)
     return;
   m->told = sum;
-  n->ops.found(n->opaque, s->group, s->port, label, info, !seen->encrypted);
+  n->ops.found(n->opaque, s->group, s->port, label, info, !seen->encrypted && !nothing);
 }
 
 /* a probe: a presentation is told as soon as its master playlist and the
@@ -891,7 +1107,7 @@ nip_tell_ready ( nip_t *n )
     m = &n->masters[i];
     where = NULL;
     seen = NULL;
-    v = nip_variant(n, m, m->at ? &n->sessions[m->at - 1] : NULL, &where, &seen);
+    v = nip_variant(n, m, m->at ? &n->sessions[m->at - 1] : NULL, 0, &where, &seen);
     if (v < 0)
       continue;
     m->at = (int)(where - n->sessions) + 1;
@@ -1018,63 +1234,232 @@ nip_under ( const char *dir, const char *location )
   return n > 0 && !strncmp(a, b, n) && b[n] == '/' && strchr(b + n + 1, '/') == NULL && nip_ext(b, ".xml");
 }
 
-typedef struct nip_guide_read {
+/* whether an address is that of a document of the guide */
+static int
+nip_guide_names ( const nip_t *n, const char *location )
+{
+  int i;
+
+  for (i = 0; i < n->nguide_urls; i++)
+    if (nip_same(n->guide_url[i], location) || nip_under(n->guide_url[i], location))
+      return 1;
+  return 0;
+}
+
+static void
+nip_guide_more ( nip_t *n, const char *what )
+{
+  if (!n->guide_told)
+    nip_log(n, 4, "nip: the content guide has more %s than are kept: a part of it is left out", what);
+  n->guide_told = 1;
+}
+
+/* what a document says of the service is forgotten */
+static void
+nip_guide_forget ( nip_t *n, nip_guide_doc_t *doc )
+{
+  if (doc->guide.nev > 0)
+    n->eit_stale = 1;
+  n->guide_bytes -= doc->guide.bytes;
+  nip_guide_clear(&doc->guide);
+  doc->read = 0;
+}
+
+/* a place for one more document, NULL: there is none. When there are too
+ * many, one that has not been listed for a while makes room; those that say
+ * nothing of the service go first */
+static nip_guide_doc_t *
+nip_guide_place ( nip_t *n )
+{
+  nip_guide_doc_t *doc = NULL;
+  nip_guide_doc_t *d;
+  int max;
+  int i;
+
+  if (n->ndocs == n->docs_max && n->docs_max < NIP_GUIDE_FILES) {
+    max = n->docs_max ? n->docs_max * 2 : 4;
+    if ((d = realloc(n->doc, sizeof(*d) * (size_t)max)) == NULL)
+      return NULL;
+    n->doc = d;
+    n->docs_max = max;
+  }
+  if (n->ndocs < n->docs_max) {
+    doc = &n->doc[n->ndocs++];
+  } else {
+    for (i = 0; i < n->ndocs; i++) {
+      d = &n->doc[i];
+      if (d->listed + NIP_STALE > NIP_NOW(n))
+        continue;
+      if (doc == NULL || (doc->guide.nev > 0 && d->guide.nev == 0) ||
+          ((doc->guide.nev > 0) == (d->guide.nev > 0) && d->listed < doc->listed))
+        doc = d;
+    }
+    if (doc == NULL) {
+      nip_guide_more(n, "documents");
+      return NULL;
+    }
+    nip_guide_forget(n, doc);
+  }
+  memset(doc, 0, sizeof(*doc));
+  return doc;
+}
+
+/* a file of a table that is a document of the guide; NULL: it is none, or
+ * there is no place for it */
+static nip_guide_doc_t *
+nip_guide_listed ( nip_t *n, const flute_file_t *f )
+{
+  nip_guide_doc_t *doc = NULL;
+  int other;
+  int i;
+
+  if (strlen(f->location) >= sizeof(doc->file) || !nip_guide_names(n, f->location))
+    return NULL;
+  if (f->length > NIP_STORE_FILE) {
+    nip_guide_more(n, "bytes");
+    return NULL;
+  }
+  for (i = 0; i < n->ndocs && doc == NULL; i++)
+    if (nip_same(n->doc[i].file, f->location))
+      doc = &n->doc[i];
+  if (doc == NULL && (doc = nip_guide_place(n)) == NULL)
+    return NULL;
+  /* whether it is another edition: by the sum and the length the table gives.
+   * If it gives neither, another TOI means another edition */
+  other = doc->edition == 0 || strncmp(doc->md5, f->md5, sizeof(doc->md5) - 1) ||
+          (f->length != 0 ? doc->length != f->length : f->md5[0] == '\0' && doc->toi != f->toi);
+  if (other) {
+    nip_copy(doc->file, sizeof(doc->file), f->location);
+    nip_copy(doc->md5, sizeof(doc->md5), f->md5);
+    doc->length = f->length;
+    doc->packed = f->packed;
+    doc->whole = 0;
+    doc->broken = 0;
+    doc->told = 0;
+    doc->edition = n->datagrams;
+  }
+  doc->toi = f->toi;
+  doc->former = 0;
+  doc->listed = NIP_NOW(n);
+  return doc;
+}
+
+typedef struct nip_guide_got {
   nip_t           *n;
   nip_guide_doc_t *doc;
-} nip_guide_read_t;
+  int              broken;      /* it cannot be unpacked */
+} nip_guide_got_t;
 
 static void
 nip_guide_doc ( void *opaque, const uint8_t *d, size_t len )
 {
-  nip_guide_read_t *r = opaque;
+  nip_guide_got_t *r = opaque;
   nip_t *n = r->n;
+  nip_guide_doc_t *doc = r->doc;
   uint8_t *un = NULL;
   size_t unlen = 0;
-  int added;
+  int events;
 
-  if (r->doc->packed) {
-    if (!flute_unpack(d, len, &un, &unlen))
+  if (doc->packed) {
+    if (!flute_unpack(d, len, &un, &unlen)) {
+      r->broken = 1;
       return;
+    }
     d = un;
     len = unlen;
   }
-  added = nip_guide_add(&n->guide, (const char *)d, len, n->guide_ref);
+  nip_guide_forget(n, doc);
+  events = nip_guide_read(&doc->guide, (const char *)d, len, n->guide_ref);
   free(un);
-  r->doc->read = 1;
-  if (added > 0)
+  if (doc->guide.bytes > NIP_GUIDE_BYTES - n->guide_bytes) {
+    nip_guide_more(n, "events");
+    nip_guide_clear(&doc->guide);
+  }
+  n->guide_bytes += doc->guide.bytes;
+  doc->read = doc->edition;
+  if (events > 0)
     n->eit_stale = 1;
-  nip_log(n, 6, "nip: %s: %d events of the guide %s", n->name[0] ? n->name : "service",
-          added < 0 ? 0 : added, nip_tail(r->doc->file));
+  nip_log(n, events > 0 ? 6 : 7, "nip: %s: %d events of the guide %s", n->name[0] ? n->name : "service",
+          events < 0 ? 0 : events, nip_tail(doc->file));
 }
 
-/* a document of the guide that is whole (this receiver or another one of
- * the process put it together) is read for the service; 1 when it is whole */
-static int
-nip_guide_try ( nip_t *n, nip_guide_doc_t *doc )
-{
-  nip_guide_read_t r = { n, doc };
-
-  if (doc->length == 0)
-    return 0;
-  /* (a service the guide does not name reads nothing, and need not go on
-   * collecting what is whole) */
-  if (doc->read || n->guide_ref[0] == '\0')
-    return nip_store_have(doc->file, doc->md5, doc->length) == 1000;
-  return nip_store_read(doc->file, doc->md5, doc->length, nip_guide_doc, &r);
-}
-
-/* the guide is read anew: its documents changed, or what it calls the
- * service */
+/* reads the documents that are whole for the service, whether this receiver
+ * or another one of the process put them together. One that cannot be
+ * unpacked although all of it came has parts of two editions, or was damaged
+ * on its way: it is collected anew */
 static void
-nip_guide_again ( nip_t *n )
+nip_guide_due ( nip_t *n )
 {
+  nip_guide_got_t r = { n, NULL, 0 };
+  nip_guide_doc_t *doc;
+  uint64_t bytes = 0;
+  int again = 0;
+  int got = 0;
+  int i;
+  int j;
+
+  /* (nothing is read for a service the guide does not name) */
+  if (n->guide_ref[0] == '\0')
+    return;
+  for (i = 0; i < n->ndocs && bytes < NIP_GUIDE_ONCE; i++) {
+    doc = &n->doc[i];
+    if (!doc->whole || doc->read == doc->edition)
+      continue;
+    bytes += doc->length;
+    r.doc = doc;
+    r.broken = 0;
+    if (!nip_store_read(doc->file, doc->md5, doc->length, nip_guide_doc, &r) || r.broken) {
+      if (r.broken) {
+        nip_store_drop(doc->file, doc->md5, doc->length);
+        if (!doc->broken)
+          nip_log(n, 4, "nip: the guide %s came whole and cannot be unpacked: it is collected anew",
+                  nip_tail(doc->file));
+        doc->broken = 1;
+      }
+      doc->whole = 0;
+      again = 1;
+    } else if (doc->guide.nev > 0 && !doc->former) {
+      got = 1;
+    }
+  }
+  if (got) {
+    for (i = 0, j = 0; i < n->ndocs; i++) {
+      if (n->doc[i].former)
+        nip_guide_forget(n, &n->doc[i]);
+      else if (j++ != i)
+        n->doc[j - 1] = n->doc[i];
+    }
+    n->ndocs = j;
+  }
+  if (again)
+    flute_ask_again(n->flute);
+}
+
+/* the events of all documents, those of the newest one first; documents that
+ * were listed together keep their order. 0: no memory */
+static int
+nip_guide_all ( const nip_t *n, int64_t today, nip_schedule_t *all )
+{
+  const nip_guide_doc_t *d;
+  uint64_t read = UINT64_MAX;
+  int at = -1;
+  int next;
   int i;
 
-  nip_guide_clear(&n->guide);
-  n->eit_stale = 1;
-  for (i = 0; i < n->ndocs; i++) {
-    n->doc[i].read = 0;
-    nip_guide_try(n, &n->doc[i]);
+  for (;;) {
+    next = -1;
+    for (i = 0; i < n->ndocs; i++) {
+      d = &n->doc[i];
+      if (d->guide.nev > 0 && (d->read < read || (d->read == read && i > at)) &&
+          (next < 0 || d->read > n->doc[next].read))
+        next = i;
+    }
+    if (next < 0)
+      return 1;
+    if (!nip_schedule_add(all, &n->doc[next].guide, today))
+      return 0;
+    at = next;
+    read = n->doc[next].read;
   }
 }
 
@@ -1085,28 +1470,34 @@ nip_guide_list ( nip_t *n, const char *txt, size_t len )
   xml_span_t doc = { txt, txt + len };
   xml_span_t tag;
   xml_span_t body;
-  char url[NIP_GUIDES][HLS_URL];
+  char (*url)[HLS_URL];
   int count = 0;
   int i;
 
-  while (count < NIP_GUIDES && xml_next(&doc, "TagRef", &tag, &body)) {
+  if ((url = calloc(NIP_GUIDES, sizeof(*url))) == NULL)
+    return;
+  while (xml_next(&doc, "TagRef", &tag, &body)) {
+    if (count == NIP_GUIDES) {
+      nip_guide_more(n, "addresses");
+      break;
+    }
     xml_text(body, url[count], sizeof(url[count]));
     if (url[count][0] != '\0')
       count++;
   }
-  for (i = 0; i < count && count == n->ndocs; i++)
-    if (strcmp(url[i], n->doc[i].url))
+  for (i = 0; i < count && count == n->nguide_urls; i++)
+    if (strcmp(url[i], n->guide_url[i]))
       break;
-  if (i == count && count == n->ndocs)
-    return;                     /* as it was */
-  memset(n->doc, 0, sizeof(n->doc));
-  for (i = 0; i < count; i++)
-    nip_copy(n->doc[i].url, sizeof(n->doc[i].url), url[i]);
-  n->ndocs = count;
-  for (i = 0; i < count; i++)
-    nip_log(n, 7, "nip: a document of the guide: %s", n->doc[i].url);
-  nip_guide_again(n);
-  flute_ask_again(n->flute);
+  if (i < count || count != n->nguide_urls) {
+    memcpy(n->guide_url, url, sizeof(n->guide_url));
+    n->nguide_urls = count;
+    for (i = 0; i < count; i++)
+      nip_log(n, 7, "nip: a document of the guide: %s", url[i]);
+    for (i = 0; i < n->ndocs; i++)
+      n->doc[i].former = !nip_guide_names(n, n->doc[i].file);
+    flute_ask_again(n->flute);
+  }
+  free(url);
 }
 
 /* the service is named: as the host calls it, else from the list when it
@@ -1116,6 +1507,7 @@ static void
 nip_names ( nip_t *n )
 {
   const nip_service_t *sv = n->pres_url[0] ? nip_service_of(n, n->pres_url) : NULL;
+  int i;
 
   if (sv != NULL) {
     nip_copy(n->name, sizeof(n->name), sv->name);
@@ -1128,7 +1520,8 @@ nip_names ( nip_t *n )
     }
     if (strcmp(n->guide_ref, sv->guide)) {
       nip_copy(n->guide_ref, sizeof(n->guide_ref), sv->guide);
-      nip_guide_again(n);
+      for (i = 0; i < n->ndocs; i++)
+        nip_guide_forget(n, &n->doc[i]);
     }
   } else if (n->pres_url[0] != '\0') {
     /* (not in a list) */
@@ -1148,6 +1541,7 @@ static void
 nip_sdt ( nip_t *n )
 {
   uint8_t sec[TS_SECTION_MAX];
+  nip_schedule_t all;
   uint32_t said;
   size_t l;
   int count;
@@ -1162,16 +1556,20 @@ nip_sdt ( nip_t *n )
     if (n->logo_told++ == 0)
       n->logo_again = n->segments + NIP_LOGO_AGAIN;
   }
+  nip_guide_due(n);
   if (n->eit_stale || today != n->eit_day) {
     n->eit_stale = 0;
     n->eit_pos = 0;
     n->eit_day = today;
-    if (!nip_eit_build(&n->guide, n->sid, n->tsid, NIP_SDT_ONID, today, &n->eit))
+    memset(&all, 0, sizeof(all));
+    if (!nip_guide_all(n, today, &all) ||
+        !nip_eit_build(&all, n->sid, n->tsid, NIP_SDT_ONID, today, &n->eit))
       nip_log(n, 3, "nip: no memory for the guide");
     else if (n->eit.n > 0)
       nip_log(n, 6, "nip: %s: guide of %d events in %d sections; %d without a description left out, "
               "%d had no room", n->name[0] ? n->name : "service", n->eit.events, n->eit.n,
               n->eit.untold, n->eit.dropped);
+    nip_schedule_clear(&all);
   }
   /* (a table that says something else than the last one is a new version
    * of it: a receiver reads a version once) */
@@ -1219,16 +1617,26 @@ nip_segment_ts ( nip_t *n, uint8_t *d, size_t len )
   size_t from;
 
   len -= len % 188;
-  if (len == 0 || d[0] != 0x47)
+  if (len == 0 || d[0] != 0x47) {
+    if (!n->odd)
+      nip_log(n, 4, "nip: %s: a segment is not a transport stream: such segments are left out",
+              n->name[0] ? n->name : "service");
+    n->odd = 1;
+    n->gap = 1;
     return;
+  }
+  if (n->gap)
+    nip_cc_gap(n);
+  n->gap = 0;
   if (!n->have_ids && ts_pat_find(d, len, &n->tsid, &n->sid, &pmt))
     n->have_ids = 1;
   nip_sdt(n);
   /* (what the segment has on the PIDs of SDT and EIT is left out: theirs
-   * are written here, and two writers of a PID break its counter) */
+   * are written here, and two writers of a PID break its counter. So is
+   * what does not begin with the sync byte of a packet) */
   for (i = 0, from = 0; i + 188 <= len; i += 188) {
     const unsigned pid = (((unsigned)d[i + 1] & 0x1f) << 8) | d[i + 2];
-    if (pid != TS_PID_SDT && pid != TS_PID_EIT) {
+    if (d[i] == 0x47 && pid != TS_PID_SDT && pid != TS_PID_EIT) {
       if (pid != 0x1fff) {
         if (!(n->cc_seen[pid / 8] & (1 << (pid % 8)))) {
           n->cc_seen[pid / 8] |= (uint8_t)(1 << (pid % 8));
@@ -1250,10 +1658,29 @@ nip_segment_ts ( nip_t *n, uint8_t *d, size_t len )
 
 /* --- MP4 fragments ------------------------------------------------------- */
 
-static uint64_t
-nip_time ( uint64_t t, uint32_t timescale )
+/* how far the time a is after b (90 kHz): a difference of 33 bits, within
+ * some 13 hours */
+static int64_t
+nip_apart ( uint64_t a, uint64_t b )
 {
-  return ((t / timescale) * 90000 + (t % timescale) * 90000 / timescale + NIP_TS_OFFSET) & 0x1ffffffffULL;
+  return (int64_t)((a - b) << 31) >> 31;
+}
+
+/* a time in the timescale of a track as the transport stream has it: 90 kHz */
+static uint64_t
+nip_ticks ( const mp4_track_t *t, int64_t s )
+{
+  const int64_t ts = (int64_t)t->timescale;
+
+  return ((uint64_t)(s / ts) * 90000 + (uint64_t)(s % ts * 90000 / ts) + NIP_TS_OFFSET) & 0x1ffffffffULL;
+}
+
+/* ... and that of one of its samples: what the edit list of the track leaves
+ * out is subtracted */
+static uint64_t
+nip_time ( const mp4_track_t *t, uint64_t time )
+{
+  return nip_ticks(t, (int64_t)(time - (uint64_t)t->shift));
 }
 
 typedef struct nip_collect {
@@ -1261,31 +1688,32 @@ typedef struct nip_collect {
   int    trk;
 } nip_collect_t;
 
-static void
+static int
 nip_sample ( void *opaque, const mp4_sample_t *sm )
 {
   const nip_collect_t *c = opaque;
   nip_t *n = c->n;
-  const uint32_t ts = n->trk[c->trk].mp4.timescale;
+  const mp4_track_t *t = &n->trk[c->trk].mp4;
   nip_au_t *a;
   int cap;
 
   if (n->nau == NIP_AUS)
-    return;
+    return 1;
   if (n->nau == n->aucap) {
     cap = n->aucap ? n->aucap * 2 : 512;
     if ((a = realloc(n->au, sizeof(*a) * (size_t)cap)) == NULL)
-      return;
+      return 1;
     n->au = a;
     n->aucap = cap;
   }
   a = &n->au[n->nau++];
-  a->dts = nip_time(sm->dts, ts);
-  a->pts = nip_time((uint64_t)((int64_t)sm->dts + sm->cto), ts);
+  a->dts = nip_time(t, sm->dts);
+  a->pts = nip_time(t, sm->dts + (uint64_t)sm->cto);
   a->data = sm->data;
   a->size = sm->size;
   a->trk = (uint8_t)c->trk;
   a->sync = (uint8_t)sm->sync;
+  return 0;
 }
 
 static int
@@ -1294,8 +1722,7 @@ nip_au_cmp ( const void *a, const void *b )
   const nip_au_t *x = a;
   const nip_au_t *y = b;
 
-  /* (the times wrap at 33 bits: a segment is far shorter than half of that) */
-  const int64_t d = (int64_t)((x->dts - y->dts) << 31) >> 31;
+  const int64_t d = nip_apart(x->dts, y->dts);
 
   if (d != 0)
     return d < 0 ? -1 : 1;
@@ -1346,7 +1773,7 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   static const uint8_t aud264[] = { 0, 0, 0, 1, 0x09, 0xf0 };
   static const uint8_t aud265[] = { 0, 0, 0, 1, 0x46, 0x01, 0x50 };
   const int hevc = t->mp4.codec == MP4_HEVC;
-  const size_t need = (size_t)a->size + t->mp4.ps_len + 16 + (size_t)a->size / 2;
+  size_t need = sizeof(aud265) + t->mp4.ps_len;
   uint8_t *b;
   size_t o = 0;
   size_t i = 0;
@@ -1355,14 +1782,7 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   int own_ps = 0;
   int type;
 
-  if (need > n->aubuf_len) {
-    if ((b = realloc(n->aubuf, need)) == NULL)
-      return 0;
-    n->aubuf = b;
-    n->aubuf_len = need;
-  }
-  b = n->aubuf;
-  /* (does it bring its parameter sets?) */
+  /* (whether it has parameter sets of its own, and how long it becomes) */
   while (i + (size_t)t->mp4.nal_len < a->size) {
     for (l = 0, k = 0; k < t->mp4.nal_len; k++)
       l = (l << 8) | a->data[i + (size_t)k];
@@ -1372,8 +1792,16 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
     type = hevc ? (a->data[i] >> 1) & 0x3f : a->data[i] & 0x1f;
     if (hevc ? (type >= 32 && type <= 34) : type == 7)
       own_ps = 1;
+    need += 4 + l;
     i += l;
   }
+  if (need > n->aubuf_len) {
+    if ((b = realloc(n->aubuf, need + need / 2)) == NULL)
+      return 0;
+    n->aubuf = b;
+    n->aubuf_len = need + need / 2;
+  }
+  b = n->aubuf;
   memcpy(b, hevc ? aud265 : aud264, hevc ? sizeof(aud265) : sizeof(aud264));
   o = hevc ? sizeof(aud265) : sizeof(aud264);
   if (a->sync && !own_ps && t->mp4.ps_len) {
@@ -1387,8 +1815,6 @@ nip_video_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
     type = hevc ? (a->data[i] >> 1) & 0x3f : a->data[i] & 0x1f;
     /* (a delimiter of its own: ours is there) */
     if (!(hevc ? type == 35 : type == 9)) {
-      if (o + 4 + l > n->aubuf_len)
-        return 0;
       memcpy(b + o, "\0\0\0\1", 4);
       memcpy(b + o + 4, a->data + i, l);
       o += 4 + l;
@@ -1425,25 +1851,76 @@ nip_audio_au ( nip_t *n, const nip_track_t *t, const nip_au_t *a )
   return len;
 }
 
+/* Pictures that are shown in another order than they are decoded in may have
+ * negative composition offsets (CMAF writes them this way): their fragment has
+ * them shown before they are decoded, which a transport stream must not say.
+ * All pictures of the track are therefore decoded earlier, by the most that
+ * any of them has been ahead so far */
+static void
+nip_reorder ( nip_t *n )
+{
+  nip_track_t *t = &n->trk[0];
+  int64_t d;
+  int i;
+
+  for (i = 0; i < n->nau; i++) {
+    d = nip_apart(n->au[i].dts, n->au[i].pts);
+    if (n->au[i].trk == 0 && d > (int64_t)t->lead)
+      t->lead = d < NIP_REORDER ? (uint64_t)d : NIP_REORDER;
+  }
+}
+
+/* when a picture is decoded: earlier than its fragment says, by the lead of
+ * its track, but after the picture before it (which may have gone out with a
+ * smaller lead) and no later than it is shown */
+static uint64_t
+nip_decoded ( nip_track_t *t, const nip_au_t *a )
+{
+  uint64_t dts = (a->dts - t->lead) & 0x1ffffffffULL;
+  int64_t d;
+
+  if (t->have_dts && (d = nip_apart(dts, t->dts)) <= 0 && d > -NIP_REORDER)
+    dts = (t->dts + 1) & 0x1ffffffffULL;
+  if (nip_apart(dts, a->pts) > 0)
+    dts = a->pts;
+  t->dts = dts;
+  t->have_dts = 1;
+  return dts;
+}
+
 /* a segment of the video rendition and the one of the audio rendition that
- * goes with it (NULL: none, or lost) as a piece of transport stream */
+ * goes with it (NULL: none, or lost; the same one when the variant has both
+ * in its segments) as a piece of transport stream */
 static void
 nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, size_t aulen )
 {
+  const uint64_t most = NIP_GROWTH(vlen + aulen) / 188;
   nip_collect_t c = { n, 0 };
   const nip_au_t *a;
   const nip_track_t *t;
+  uint64_t before;
   size_t l;
+  int pictures;
   int i;
 
   n->nau = 0;
   if (n->trk[0].have_init)
     mp4_fragments(v, vlen, &n->trk[0].mp4, nip_sample, &c);
+  nip_reorder(n);
+  pictures = n->nau;
   c.trk = 1;
   if (au != NULL && n->trk[1].have_init)
     mp4_fragments(au, aulen, &n->trk[1].mp4, nip_sample, &c);
   if (n->nau == 0)
     return;
+  /* (after a gap in all of the service, or only in its sound) */
+  if (n->gap)
+    nip_cc_gap(n);
+  else if (n->trk[1].gap && n->nau > pictures)
+    n->trk[1].pes.cc = (uint8_t)((n->trk[1].pes.cc + 1) & 15);
+  if (n->gap || n->nau > pictures)
+    n->trk[1].gap = 0;
+  n->gap = 0;
   qsort(n->au, (size_t)n->nau, sizeof(n->au[0]), nip_au_cmp);
   if (!n->have_ids) {
     n->tsid = n->port;
@@ -1451,9 +1928,18 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
     n->have_ids = 1;
   }
   nip_sdt(n);
+  before = n->st.packets;
   for (i = 0; i < n->nau; i++) {
     a = &n->au[i];
     t = &n->trk[a->trk];
+    /* (no proper segment grows by that much) */
+    if (n->st.packets - before > most) {
+      if (!n->cut)
+        nip_log(n, 4, "nip: %s: a segment of %zu bytes became more than %llu packets: the rest of it is left out",
+                n->name[0] ? n->name : "service", vlen + aulen, (unsigned long long)most);
+      n->cut = 1;
+      break;
+    }
     if (!n->tables_any || ((a->dts - n->tables_at) & 0x1ffffffffULL) >= NIP_TABLES_EVERY) {
       nip_tables(n);
       n->tables_at = a->dts;
@@ -1466,7 +1952,7 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
                    !n->trk[0].have_init || n->trk[0].mp4.codec == MP4_AAC,
                    (a->dts - NIP_PCR_LEAD) & 0x1ffffffffULL, 1, nip_out, n);
     } else if ((l = nip_video_au(n, t, a)) != 0) {
-      ts_pes_out(&n->trk[a->trk].pes, n->aubuf, l, a->pts, a->dts, 1,
+      ts_pes_out(&n->trk[a->trk].pes, n->aubuf, l, a->pts, nip_decoded(&n->trk[a->trk], a), 1,
                  (a->dts - NIP_PCR_LEAD) & 0x1ffffffffULL, a->sync, nip_out, n);
     }
   }
@@ -1474,25 +1960,76 @@ nip_segment_mp4 ( nip_t *n, const uint8_t *v, size_t vlen, const uint8_t *au, si
 
 /* --- the order ---------------------------------------------------------- */
 
-static void
-nip_done_add ( nip_t *n, const char *url )
+/* a file beside a media playlist (the playlist names a segment when it is
+ * whole, not before: it is taken by where it is) */
+static int
+nip_beside ( const char *playlist, const char *location )
 {
-  n->done[n->donepos] = nip_url_sum(url);
-  n->donepos = (n->donepos + 1) % NIP_DONE;
-  if (n->ndone < NIP_DONE)
-    n->ndone++;
+  const char *a = nip_tail(playlist);
+  const char *b = nip_tail(location);
+  const char *e = strrchr(a, '/');
+
+  if (playlist[0] == '\0' || e == NULL)
+    return 0;
+  return !strncmp(a, b, (size_t)(e - a) + 1) && strchr(b + (e - a) + 1, '/') == NULL;
 }
 
+/* a file where the segments of a media playlist are: beside the playlist,
+ * or beside the segments it names - those may lie in a directory of their
+ * own ("480p/1796414447.m4s", SES on 19.2E) */
 static int
-nip_done ( const nip_t *n, const char *url )
+nip_beside_media ( const char *playlist, const hls_media_t *md, const char *location )
 {
-  const uint32_t h = nip_url_sum(url);
+  if (nip_beside(playlist, location))
+    return 1;
+  if (playlist[0] == '\0')
+    return 0;
+  if (md->map[0] != '\0' && nip_beside(md->map, location))
+    return 1;
+  return md->nsegments > 0 && nip_beside(md->segment[md->nsegments - 1].url, location);
+}
+
+/* which file of the stream this one is */
+static void
+nip_id_of ( nip_id_t *id, const flute_file_t *f )
+{
+  memset(id, 0, sizeof(*id));
+  id->group = f->group;
+  id->port = f->port;
+  id->tsi = f->tsi;
+  id->toi = f->toi;
+  id->length = f->length;
+  nip_copy(id->md5, sizeof(id->md5), f->md5);
+}
+
+/* 1: both are the same file, 0: they are two files, -1: it cannot be told
+ * (two objects of the same length, without a checksum) */
+static int
+nip_id_same ( const nip_id_t *a, const nip_id_t *b )
+{
+  if (a->md5[0] != '\0' && b->md5[0] != '\0')
+    return !strcmp(a->md5, b->md5);
+  if (a->length != 0 && b->length != 0 && a->length != b->length)
+    return 0;
+  if (a->group == b->group && a->port == b->port && a->tsi == b->tsi && a->toi == b->toi)
+    return 1;
+  return -1;
+}
+
+/* the last segment of that name that was dealt with; NULL: there was none */
+static nip_done_t *
+nip_done ( nip_t *n, const char *url )
+{
+  const uint32_t sum = nip_url_sum(url);
+  nip_done_t *d;
   int i;
 
-  for (i = 0; i < n->ndone; i++)
-    if (n->done[i] == h)
-      return 1;
-  return 0;
+  for (i = 1; i <= n->ndone; i++) {
+    d = &n->done[(n->donepos + NIP_DONE - i) % NIP_DONE];
+    if (d->url == sum)
+      return d;
+  }
+  return NULL;
 }
 
 static void
@@ -1501,6 +2038,22 @@ nip_pending_drop ( nip_t *n, int i )
   free(n->pending[i].data);
   memmove(&n->pending[i], &n->pending[i + 1], sizeof(n->pending[0]) * (size_t)(n->npending - i - 1));
   n->npending--;
+}
+
+/* a segment that went out, or that is not needed: it is not collected once
+ * more when a table lists it again */
+static void
+nip_pending_done ( nip_t *n, int i )
+{
+  nip_done_t *d = &n->done[n->donepos];
+
+  d->url = nip_url_sum(n->pending[i].url);
+  d->id = n->pending[i].id;
+  d->sum = n->pending[i].sum;
+  n->donepos = (n->donepos + 1) % NIP_DONE;
+  if (n->ndone < NIP_DONE)
+    n->ndone++;
+  nip_pending_drop(n, i);
 }
 
 static int
@@ -1515,199 +2068,129 @@ nip_pending_find ( const nip_t *n, const char *url )
 }
 
 /* a later segment of the list than i waits already: what is not here by
- * now will not come */
+ * now will not come. (An encrypted one is of no use, and says nothing.) */
 static int
 nip_later_waits ( const nip_t *n, const hls_media_t *md, int i )
 {
   int k;
 
   for (k = i + 1; k < md->nsegments; k++)
-    if (nip_pending_find(n, md->segment[k].url) >= 0)
+    if (!md->segment[k].encrypted && nip_pending_find(n, md->segment[k].url) >= 0)
       return 1;
   return 0;
 }
 
-/* MP4 fragments: the service has segments of its own for the audio */
+/* the segments of a media playlist are MP4 fragments: they have an
+ * initialisation segment, or have names like such files. (A transport stream
+ * may have an initialisation segment too, RFC 8216, 3.2.) */
 static int
-nip_fmp4 ( const nip_t *n )
+nip_fmp4 ( const hls_media_t *md )
 {
-  return n->trk[0].media.map[0] != '\0' ||
-         (n->trk[0].media.nsegments > 0 && nip_ext(n->trk[0].media.segment[0].url, ".m4s"));
+  static const char *const ext[] = { ".m4s", ".mp4", ".m4v", ".m4a", ".cmfv", ".cmfa" };
+  size_t i;
+
+  if (md->nsegments == 0 || nip_ext(md->segment[0].url, ".ts"))
+    return 0;
+  for (i = 0; i < sizeof(ext) / sizeof(ext[0]); i++)
+    if (nip_ext(md->segment[0].url, ext[i]))
+      return 1;
+  return md->map[0] != '\0';
 }
 
-/* how far the time a is after b (90 kHz): a difference of 33 bits, within
- * some 13 hours */
+/* ... or sound without a container (RFC 8216, 3.4) */
+static int
+nip_packed ( const hls_media_t *md )
+{
+  static const char *const ext[] = { ".aac", ".mp3", ".ac3", ".ec3" };
+  size_t i;
+
+  for (i = 0; md->nsegments > 0 && i < sizeof(ext) / sizeof(ext[0]); i++)
+    if (nip_ext(md->segment[0].url, ext[i]))
+      return 1;
+  return 0;
+}
+
+/* the playlists of the service: of its variant (0), of its sound (1), of
+ * the other variants (2 on) */
+static const nip_list_t *
+nip_list ( const nip_t *n, int k )
+{
+  return k < 2 ? &n->trk[k].list : &n->alt[k - 2].list;
+}
+
+/* the number of an entry as the service counts */
 static int64_t
-nip_apart ( uint64_t a, uint64_t b )
+nip_seq ( const nip_list_t *l, int i )
 {
-  return (int64_t)((a - b) << 31) >> 31;
+  return l->media.segment[i].seq - l->shift;
 }
 
-/* another variant whose list was read and whose numbers are known as the
- * variant taken counts them, and the number of its segment k so */
+/* the entry of a number of the service in a playlist; -1: it has none, or
+ * how it counts is not known */
 static int
-nip_alt_known ( const nip_alt_t *al )
+nip_place ( const nip_list_t *l, int64_t seq )
 {
-  return al->have && al->mapped;
+  int i;
+
+  for (i = 0; l->mapped && i < l->media.nsegments; i++)
+    if (nip_seq(l, i) == seq)
+      return i;
+  return -1;
 }
 
-static uint64_t
-nip_alt_seq ( const nip_alt_t *al, int k )
-{
-  return al->media.segment[k].seq - al->shift;
-}
-
-/* How the other variants count: the segment of a variant that waits and
- * starts with the last one that went out (the closest, within half the
- * length of that one, a second at most) has its number. Asked again before
- * each number, so that a variant whose numbers went another way than those
- * of the variant taken (its packager started anew) is known anew as soon as
- * such a segment of it is here */
-static void
-nip_alt_map ( nip_t *n )
-{
-  const int64_t near = n->last_ms > 0 && n->last_ms < 2000 ? (int64_t)n->last_ms * 45 : 90000;
-  uint64_t pts;
-  int64_t best_d;
-  int64_t d;
-  int best;
-  int a;
-  int k;
-  int j;
-
-  if (!n->have_last)
-    return;
-  for (a = 0; a < n->nalt; a++) {
-    nip_alt_t *al = &n->alt[a];
-    best = -1;
-    best_d = near;
-    for (k = 0; al->have && k < al->media.nsegments; k++) {
-      if ((j = nip_pending_find(n, al->media.segment[k].url)) < 0 ||
-          !ts_first_pts(n->pending[j].data, n->pending[j].len, &pts))
-        continue;
-      d = nip_apart(pts, n->last_pts);
-      if (d < 0)
-        d = -d;
-      if (d < best_d) {
-        best_d = d;
-        best = k;
-      }
-    }
-    if (best >= 0) {
-      al->shift = al->media.segment[best].seq - (n->next_seq - 1);
-      al->mapped = 1;
-    }
-  }
-}
-
-/* a segment of another variant with a later number than seq waits: the one
- * of this number is due */
+/* a playlist of the service names the segment, whatever its number says */
 static int
-nip_alt_later ( const nip_t *n, uint64_t seq )
+nip_named ( const nip_t *n, const char *url )
 {
-  int a;
+  const nip_list_t *l;
+  int i;
   int k;
 
-  for (a = 0; a < n->nalt; a++)
-    for (k = 0; nip_alt_known(&n->alt[a]) && k < n->alt[a].media.nsegments; k++)
-      if (nip_alt_seq(&n->alt[a], k) > seq && nip_pending_find(n, n->alt[a].media.segment[k].url) >= 0)
+  for (k = 0; k < 2 + n->nalt; k++)
+    for (l = nip_list(n, k), i = 0; i < l->media.nsegments; i++)
+      if (nip_same(l->media.segment[i].url, url))
         return 1;
   return 0;
 }
 
-/* the segment of the number seq of another variant that is here, the best
- * variant first: its place among those that wait (-1 none), which variant,
- * its entry in the list of that variant. It is taken only when it starts
- * where the segment before ended (within a second): the variants of a
- * presentation show the same at the same time */
+/* ... and it does with a number that is past */
 static int
-nip_alt_find ( nip_t *n, uint64_t seq, int *which, const hls_segment_t **seg )
+nip_past ( const nip_t *n, const char *url )
 {
-  uint64_t pts;
-  int64_t d;
-  int a;
+  const nip_list_t *l;
+  int i;
   int k;
-  int j;
 
-  if (!n->have_last)
-    return -1;
-  for (a = 0; a < n->nalt; a++)
-    for (k = 0; nip_alt_known(&n->alt[a]) && k < n->alt[a].media.nsegments; k++) {
-      if (nip_alt_seq(&n->alt[a], k) != seq)
-        continue;
-      if ((j = nip_pending_find(n, n->alt[a].media.segment[k].url)) < 0)
-        break;
-      if (!ts_first_pts(n->pending[j].data, n->pending[j].len, &pts))
-        break;
-      d = nip_apart(pts, n->last_pts + (uint64_t)n->last_ms * 90);
-      if (d < -90000 || d > 90000)
-        break;
-      *which = a;
-      *seg = &n->alt[a].media.segment[k];
-      return j;
-    }
-  return -1;
+  for (k = 0; n->started && k < 2 + n->nalt; k++)
+    for (l = nip_list(n, k), i = 0; l->mapped && i < l->media.nsegments; i++)
+      if (nip_seq(l, i) < n->next_seq && nip_same(l->media.segment[i].url, url))
+        return 1;
+  return 0;
 }
 
-/* why no other variant stood in for the segment of a number, for the log:
- * of each one whether its list has the number, whether the segment came,
- * and how far it starts from where the one before ended */
-static void
-nip_alt_why ( nip_t *n, uint64_t seq, char *buf, size_t len )
+/* when a segment that waits starts (90 kHz): one of a transport stream, or
+ * one of MP4 fragments as a segment of the stream k of the service */
+static int
+nip_start ( const nip_t *n, int k, int j, uint64_t *at )
 {
-  char one[160];
-  uint64_t pts;
-  int64_t d;
-  int a;
-  int k;
-  int j;
+  const nip_pending_t *p = &n->pending[j];
+  int64_t t;
 
-  buf[0] = '\0';
-  for (a = 0; a < n->nalt; a++) {
-    const nip_alt_t *al = &n->alt[a];
-    const char *what = "its list does not have the number";
-    char apart[96];
-
-    if (!al->have)
-      what = "no list of it yet";
-    else if (!al->mapped)
-      what = "how it counts is not known yet";
-    for (k = 0; nip_alt_known(al) && k < al->media.nsegments; k++)
-      if (nip_alt_seq(al, k) == seq) {
-        what = "did not come";
-        if ((j = nip_pending_find(n, al->media.segment[k].url)) >= 0) {
-          what = "here, without a time stamp";
-          if (!n->have_last) {
-            what = "here, but no segment went out before it";
-          } else if (ts_first_pts(n->pending[j].data, n->pending[j].len, &pts)) {
-            d = nip_apart(pts, n->last_pts + (uint64_t)n->last_ms * 90);
-            snprintf(apart, sizeof(apart), "here, but starts %d s from where the last one ended",
-                     (int)(d / 90000));
-            what = apart;
-          }
-        }
-        break;
-      }
-    snprintf(one, sizeof(one), "%s%dx%d: %s", a ? "; " : "", al->width, al->height, what);
-    nip_cat(buf, len, one);
-  }
-  if (n->nalt == 0)
-    nip_copy(buf, len, "there is no other variant");
+  if (!n->fmp4)
+    return ts_first_pts(p->data, p->len, at);
+  if (!n->trk[k].have_init || !mp4_start(p->data, p->len, &n->trk[k].mp4, &t))
+    return 0;
+  *at = nip_ticks(&n->trk[k].mp4, t);
+  return 1;
 }
 
-/* a segment of a TS that goes out now: where it starts and how long it is */
-static void
-nip_last ( nip_t *n, const uint8_t *d, size_t len, uint32_t ms )
+/* how far apart two times are, either way */
+static int64_t
+nip_distance ( uint64_t a, uint64_t b )
 {
-  uint64_t pts;
+  const int64_t d = nip_apart(a, b);
 
-  if (ts_first_pts(d, len, &pts)) {
-    n->last_pts = pts;
-    n->have_last = 1;
-  } else if (n->have_last) {
-    n->last_pts += (uint64_t)n->last_ms * 90;
-  }
-  n->last_ms = ms;
+  return d < 0 ? -d : d;
 }
 
 static int
@@ -1757,54 +2240,301 @@ nip_gone ( nip_t *n, const char *url )
             n->name[0] ? n->name : "service", nip_tail(url));
 }
 
-/* --- segments of a TS: by their numbers, from whichever variant has them --- */
-
-/* a later segment than seq of the variant taken waits */
-static int
-nip_own_later ( const nip_t *n, uint64_t seq )
+/* a segment goes out: from here on it is counted anew how often the playlists
+ * go on without one */
+static void
+nip_went_out ( nip_t *n )
 {
-  const hls_media_t *md = &n->trk[0].media;
   int k;
 
-  for (k = 0; k < md->nsegments; k++)
-    if (md->segment[k].seq > seq && nip_pending_find(n, md->segment[k].url) >= 0)
-      return 1;
-  return 0;
+  n->segments++;
+  n->started = 1;
+  n->trk[0].list.news = n->trk[1].list.news = 0;
+  for (k = 0; k < n->nalt; k++)
+    n->alt[k].list.news = 0;
 }
 
-/* another variant lists the number seq */
-static int
-nip_alt_lists ( const nip_t *n, uint64_t seq )
+/* --- segments of a TS: by their numbers, from whichever variant has them --- */
+
+/* a segment of a TS that goes out now: where it starts and how long it is */
+static void
+nip_last ( nip_t *n, const uint8_t *d, size_t len, uint32_t ms )
 {
-  int a;
+  uint64_t pts;
+
+  if (ts_first_pts(d, len, &pts)) {
+    n->last_pts = pts;
+    n->have_last = 1;
+  } else if (n->have_last) {
+    n->last_pts += (uint64_t)n->last_ms * 90;
+  }
+  n->last_ms = ms;
+}
+
+/* Learns how the playlists count: a waiting segment that starts at the same
+ * time as the last one that went out has the same number, and one that starts
+ * where that one ended has the next number. The closest match counts, within
+ * half the length of the last segment and a second at most. For the other
+ * variants this is done again before each number: if the numbers of one change
+ * because its packager started anew, they are known again as soon as such a
+ * segment is here. For the variant taken it is done only when the service
+ * began with another one. */
+static void
+nip_learn ( nip_t *n )
+{
+  const int64_t near = n->last_ms > 0 && n->last_ms < 2000 ? (int64_t)n->last_ms * 45 : 90000;
+  const uint64_t end = n->last_pts + (uint64_t)n->last_ms * 90;
+  nip_list_t *l;
+  uint64_t at;
+  int64_t best;
+  int64_t d;
+  int k;
+  int i;
+  int j;
+
+  for (k = 0; n->have_last && k < 2 + n->nalt; k++) {
+    l = k < 2 ? &n->trk[k].list : &n->alt[k - 2].list;
+    if (k == 1 || (k == 0 && l->mapped))
+      continue;
+    best = near;
+    for (i = 0; i < l->media.nsegments; i++) {
+      if ((j = nip_pending_find(n, l->media.segment[i].url)) < 0 || !nip_start(n, 0, j, &at))
+        continue;
+      if ((d = nip_distance(at, n->last_pts)) < best) {
+        best = d;
+        l->shift = l->media.segment[i].seq - (n->next_seq - 1);
+        l->mapped = 1;
+      }
+      if ((d = nip_distance(at, end)) < best) {
+        best = d;
+        l->shift = l->media.segment[i].seq - n->next_seq;
+        l->mapped = 1;
+      }
+    }
+  }
+}
+
+/* a segment with a later number than seq waits, so that of seq is due */
+static int
+nip_later ( const nip_t *n, int64_t seq )
+{
+  const nip_list_t *l;
+  int i;
   int k;
 
-  for (a = 0; a < n->nalt; a++)
-    for (k = 0; nip_alt_known(&n->alt[a]) && k < n->alt[a].media.nsegments; k++)
-      if (nip_alt_seq(&n->alt[a], k) == seq)
+  for (k = 0; k < 2 + n->nalt; k++)
+    for (l = nip_list(n, k), i = 0; l->mapped && i < l->media.nsegments; i++)
+      if (nip_seq(l, i) > seq && !l->media.segment[i].encrypted &&
+          nip_pending_find(n, l->media.segment[i].url) >= 0)
         return 1;
   return 0;
 }
 
-/* the first number after seq a list of any variant has (seq + 1: none) -
- * of one whose numbers are known */
-static uint64_t
-nip_listed_after ( const nip_t *n, uint64_t seq )
+/* another variant than the one taken lists the number, and not encrypted */
+static int
+nip_alt_lists ( const nip_t *n, int64_t seq )
 {
-  const hls_media_t *md = &n->trk[0].media;
-  uint64_t next = 0;
-  uint64_t s;
-  int a;
+  int i;
   int k;
 
-  for (k = 0; k < md->nsegments; k++)
-    if (md->segment[k].seq > seq && (next == 0 || md->segment[k].seq < next))
-      next = md->segment[k].seq;
-  for (a = 0; a < n->nalt; a++)
-    for (k = 0; nip_alt_known(&n->alt[a]) && k < n->alt[a].media.nsegments; k++)
-      if ((s = nip_alt_seq(&n->alt[a], k)) > seq && (next == 0 || s < next))
-        next = s;
-  return next != 0 ? next : seq + 1;
+  for (k = 2; k < 2 + n->nalt; k++)
+    if ((i = nip_place(nip_list(n, k), seq)) >= 0 && !nip_list(n, k)->media.segment[i].encrypted)
+      return 1;
+  return 0;
+}
+
+/* the first number after seq that a playlist has (seq + 1: none does) */
+static int64_t
+nip_listed_after ( const nip_t *n, int64_t seq )
+{
+  const nip_list_t *l;
+  int64_t next = seq + 1;
+  int any = 0;
+  int i;
+  int k;
+
+  for (k = 0; k < 2 + n->nalt; k++)
+    for (l = nip_list(n, k), i = 0; l->mapped && i < l->media.nsegments; i++)
+      if (nip_seq(l, i) > seq && (!any || nip_seq(l, i) < next)) {
+        next = nip_seq(l, i);
+        any = 1;
+      }
+  return next;
+}
+
+/* The segment of the number seq of another variant that is here, the best
+ * variant first: its place among those that wait (-1: none), the playlist
+ * it is of and its entry there. It is taken only when it starts where the
+ * segment before ended (within a second): the variants of a presentation
+ * show the same at the same time. If that time is not known, only the
+ * variant that is going out already is continued. */
+static int
+nip_alt_find ( const nip_t *n, int64_t seq, int *which, int *entry )
+{
+  const nip_list_t *l;
+  uint64_t at;
+  int i;
+  int j;
+  int k;
+
+  for (k = 2; k < 2 + n->nalt; k++) {
+    l = nip_list(n, k);
+    if ((i = nip_place(l, seq)) < 0 || l->media.segment[i].encrypted ||
+        (j = nip_pending_find(n, l->media.segment[i].url)) < 0)
+      continue;
+    if (n->have_last ? !nip_start(n, 0, j, &at) ||
+                       nip_distance(at, n->last_pts + (uint64_t)n->last_ms * 90) > 90000 : k != n->from)
+      continue;
+    *which = k;
+    *entry = i;
+    return j;
+  }
+  return -1;
+}
+
+/* why no other variant stood in for the segment of a number, for the log:
+ * of each one whether its list has the number, whether the segment came,
+ * and how far it starts from where the one before ended */
+static void
+nip_alt_why ( const nip_t *n, int64_t seq, char *buf, size_t len )
+{
+  const nip_list_t *l;
+  const char *what;
+  char apart[96];
+  char one[160];
+  uint64_t at;
+  int a;
+  int i;
+  int j;
+
+  buf[0] = '\0';
+  for (a = 0; a < n->nalt; a++) {
+    l = &n->alt[a].list;
+    i = nip_place(l, seq);
+    if (l->media.nsegments == 0) {
+      what = "no list of it yet";
+    } else if (!l->mapped) {
+      what = "how it counts is not known yet";
+    } else if (i < 0) {
+      what = "its list does not have the number";
+    } else if (l->media.segment[i].encrypted) {
+      what = "encrypted";
+    } else if ((j = nip_pending_find(n, l->media.segment[i].url)) < 0) {
+      what = "did not come";
+    } else if (!n->have_last) {
+      what = "here, but no segment went out before it";
+    } else if (!nip_start(n, 0, j, &at)) {
+      what = "here, without a time stamp";
+    } else {
+      snprintf(apart, sizeof(apart), "here, but starts %d s from where the last one ended",
+               (int)(nip_apart(at, n->last_pts + (uint64_t)n->last_ms * 90) / 90000));
+      what = apart;
+    }
+    snprintf(one, sizeof(one), "%s%dx%d: %s", a ? "; " : "", n->alt[a].width, n->alt[a].height, what);
+    nip_cat(buf, len, one);
+  }
+  if (n->nalt == 0)
+    nip_copy(buf, len, "there is no other variant");
+}
+
+/* the segments go out from the playlist k from the number seq on */
+static void
+nip_from ( nip_t *n, int k, int64_t seq )
+{
+  if (k == n->from)
+    return;
+  n->from = k;
+  if (k == 0)
+    nip_log(n, 6, "nip: %s: the segments of its variant come again", n->name[0] ? n->name : "service");
+  else
+    nip_log(n, 4, "nip: %s: segments of its variant do not come (from number %lld on): those of %dx%d go out",
+            n->name[0] ? n->name : "service", (long long)seq, n->alt[k - 2].width, n->alt[k - 2].height);
+}
+
+/* The start of a service with TS segments: the first segment of the variant
+ * taken that is here goes first. If there is none, but another variant has two
+ * segments, the service begins with that one and counts by its playlist until
+ * a segment of the variant taken tells how its own playlist counts. (If a
+ * segment beside the playlist of the variant taken is in no playlist yet, the
+ * next edition will name it, and the service waits for that.) */
+static int
+nip_begin ( nip_t *n )
+{
+  nip_list_t *own = &n->trk[0].list;
+  nip_list_t *l;
+  int first;
+  int count;
+  int i;
+  int k;
+
+  for (i = 0; i < own->media.nsegments; i++)
+    if (!own->media.segment[i].encrypted && nip_pending_find(n, own->media.segment[i].url) >= 0) {
+      own->mapped = 1;
+      own->shift = 0;
+      n->next_seq = own->media.segment[i].seq;
+      n->from = 0;
+      n->started = 1;
+      return 1;
+    }
+  for (i = 0; i < n->npending; i++)
+    if (nip_beside_media(own->url, &own->media, n->pending[i].url) && !nip_named(n, n->pending[i].url))
+      return 0;
+  for (k = 2; k < 2 + n->nalt; k++) {
+    l = &n->alt[k - 2].list;
+    for (count = 0, first = -1, i = 0; i < l->media.nsegments; i++)
+      if (!l->media.segment[i].encrypted && nip_pending_find(n, l->media.segment[i].url) >= 0) {
+        if (first < 0)
+          first = i;
+        count++;
+      }
+    if (count < 2)
+      continue;
+    own->mapped = 0;
+    own->shift = 0;
+    l->mapped = 1;
+    l->shift = 0;
+    n->next_seq = l->media.segment[first].seq;
+    n->started = 1;
+    nip_from(n, k, n->next_seq);
+    return 1;
+  }
+  return 0;
+}
+
+/* Nothing goes out for the number seq: the continuity counters show a gap, and
+ * the time moves on by what is missing. If no playlist has the number because
+ * the numbers jumped ahead, everything up to the next number they have is one
+ * gap, and the end of the last segment says nothing about what comes then.
+ * sg: the entry of the variant taken, NULL when it has none. If that one is
+ * encrypted, nothing was lost. */
+static void
+nip_skip ( nip_t *n, int64_t seq, const hls_segment_t *sg )
+{
+  char why[320];
+  int64_t next = seq + 1;
+
+  if (sg == NULL && !nip_alt_lists(n, seq))
+    next = nip_listed_after(n, seq);
+  if (sg == NULL || !sg->encrypted) {
+    n->st.lost++;
+    if (sg != NULL)
+      nip_gone(n, sg->url);
+    if (next > seq + 1) {
+      nip_log(n, 4, "nip: %s: nothing goes out for the numbers %lld to %lld (no list has them)",
+              n->name[0] ? n->name : "service", (long long)seq, (long long)(next - 1));
+      n->have_last = 0;
+    } else {
+      nip_alt_why(n, seq, why, sizeof(why));
+      nip_log(n, 4, "nip: %s: nothing goes out for the segment of the number %lld (%s)",
+              n->name[0] ? n->name : "service", (long long)seq, why);
+    }
+  }
+  n->gap = 1;
+  if (n->have_last)
+    n->last_pts += (uint64_t)n->last_ms * 90;
+  if (sg != NULL)
+    n->last_ms = sg->ms;
+  n->next_seq = next;
 }
 
 /* Segments of a TS go out by their numbers: the next one is the one of the
@@ -1813,322 +2543,324 @@ nip_listed_after ( const nip_t *n, uint64_t seq )
  * of another variant goes out for it - the variants of a presentation show
  * the same at the same time, in segments that start alike. They need not
  * count alike: the numbers of another variant are taken as those of the
- * variant taken by the start of its segments (nip_alt_map), and say nothing
+ * variant taken by the start of its segments (nip_learn), and say nothing
  * before that is known. A sender leaves out segments of one variant for a
  * while, and then its playlist stands still too: the numbers go on by what
- * the other variants list. A number no variant has is lost. */
+ * the other variants list. A number no variant has is lost. An encrypted
+ * segment never goes out: that of a variant that is not encrypted takes its
+ * place, as if it had not come. */
 static void
 nip_emit_ts ( nip_t *n )
 {
-  const hls_media_t *md = &n->trk[0].media;
+  const nip_list_t *own = &n->trk[0].list;
   const hls_segment_t *sg;
-  const hls_segment_t *asg;
-  char why[320];
-  uint64_t seq;
-  uint64_t next;
-  int which;
+  const hls_segment_t *go;
+  int64_t seq;
   int i;
   int j;
+  int k;
 
-  if (!n->started) {
-    /* the first one of the variant taken that is here begins */
-    for (i = 0; i < md->nsegments; i++)
-      if (nip_pending_find(n, md->segment[i].url) >= 0)
-        break;
-    if (i == md->nsegments)
-      return;
-    n->next_seq = md->segment[i].seq;
-    n->started = 1;
-  }
+  if (!n->started && !nip_begin(n))
+    return;
   for (;;) {
-    nip_alt_map(n);
+    nip_learn(n);
     seq = n->next_seq;
-    sg = NULL;
-    for (i = 0; i < md->nsegments; i++)
-      if (md->segment[i].seq == seq) {
-        sg = &md->segment[i];
-        break;
+    k = 0;
+    i = nip_place(own, seq);
+    sg = go = i >= 0 ? &own->media.segment[i] : NULL;
+    j = sg != NULL && !sg->encrypted ? nip_pending_find(n, sg->url) : -1;
+    if (j < 0) {
+      if (!nip_later(n, seq) && (sg == NULL || !sg->encrypted || nip_alt_lists(n, seq)))
+        break;                  /* it may still come */
+      if ((j = nip_alt_find(n, seq, &k, &i)) < 0) {
+        nip_skip(n, seq, sg);
+        continue;
       }
-    if (sg != NULL && (j = nip_pending_find(n, sg->url)) >= 0) {
-      if (n->alt_now >= 0) {
-        n->alt_now = -1;
-        nip_log(n, 6, "nip: %s: the segments of its variant come again", n->name[0] ? n->name : "service");
-      }
-      nip_last(n, n->pending[j].data, n->pending[j].len, sg->ms);
-      nip_segment_ts(n, n->pending[j].data, n->pending[j].len);
-      nip_pending_drop(n, j);
-    } else if (!nip_own_later(n, seq) && !nip_alt_later(n, seq)) {
-      break;                    /* it may still come */
-    } else if ((j = nip_alt_find(n, seq, &which, &asg)) >= 0) {
-      if (n->alt_now != which) {
-        n->alt_now = which;
-        nip_log(n, 4, "nip: %s: segments of its variant do not come (from number %llu on): those of %dx%d go out",
-                n->name[0] ? n->name : "service", (unsigned long long)seq, n->alt[which].width,
-                n->alt[which].height);
-      }
-      nip_last(n, n->pending[j].data, n->pending[j].len, asg->ms);
-      nip_segment_ts(n, n->pending[j].data, n->pending[j].len);
-      nip_done_add(n, n->pending[j].url);
-      nip_pending_drop(n, j);
-      if (sg != NULL)
-        flute_forget(n->flute, nip_gone_quiet, (void *)(uintptr_t)sg->url);
-    } else {
-      /* no variant has it: what goes out next does not follow - said by
-       * the counters, and the time goes on by what is missing. A number
-       * no list has, where the lists went on further ahead (their numbers
-       * jumped), is one gap up to the next number they have: where the
-       * segment before ended says nothing of what comes then */
-      next = sg == NULL && !nip_alt_lists(n, seq) ? nip_listed_after(n, seq) : seq + 1;
-      n->st.lost++;
-      if (sg != NULL)
-        nip_gone(n, sg->url);
-      if (next > seq + 1) {
-        nip_log(n, 4, "nip: %s: nothing goes out for the numbers %llu to %llu (no list has them)",
-                n->name[0] ? n->name : "service", (unsigned long long)seq, (unsigned long long)(next - 1));
-        n->have_last = 0;
-      } else {
-        nip_alt_why(n, seq, why, sizeof(why));
-        nip_log(n, 4, "nip: %s: nothing goes out for the segment of the number %llu (%s)",
-                n->name[0] ? n->name : "service", (unsigned long long)seq, why);
-      }
-      nip_cc_gap(n);
-      if (n->have_last)
-        n->last_pts += (uint64_t)n->last_ms * 90;
-      if (sg != NULL) {
-        n->last_ms = sg->ms;
-        nip_done_add(n, sg->url);
-      }
-      n->next_seq = next;
-      continue;
+      go = &nip_list(n, k)->media.segment[i];
     }
-    if (sg != NULL)
-      nip_done_add(n, sg->url);
-    n->segments++;
+    nip_from(n, k, seq);
+    nip_last(n, n->pending[j].data, n->pending[j].len, go->ms);
+    nip_segment_ts(n, n->pending[j].data, n->pending[j].len);
+    nip_pending_done(n, j);
+    if (k != 0 && sg != NULL)
+      flute_forget(n->flute, nip_gone_quiet, (void *)(uintptr_t)sg->url);
+    nip_went_out(n);
     n->next_seq = seq + 1;
   }
 }
 
-/* the audio segment that goes with a video segment, in the list of the
- * audio: the one of its number - or, where the addresses have the times,
- * the one that starts nearest to it, within half of it (the segments of
- * both are not cut at the very same time); as many as it has: none */
-static int
-nip_audio_of ( const hls_media_t *ad, const hls_media_t *md, const hls_segment_t *sg )
-{
-  const uint64_t half = sg->ms ? sg->ms * (uint64_t)500 : 500000;
-  uint64_t d;
-  uint64_t least = half + 1;
-  int best = ad->nsegments;
-  int k;
+/* --- MP4 fragments: in the order of the playlist, the sound with the picture --- */
 
-  for (k = 0; k < ad->nsegments; k++) {
-    if (!md->by_time || !ad->by_time) {
-      if (ad->segment[k].seq == sg->seq)
-        return k;
-      continue;
-    }
-    d = ad->segment[k].seq > sg->seq ? ad->segment[k].seq - sg->seq : sg->seq - ad->segment[k].seq;
-    if (d < least) {
+/* the sound of a segment of the picture, when it is not here */
+enum { NIP_SOUND_LOST = -1, NIP_SOUND_AWAITED = -2, NIP_SOUND_NONE = -3 };
+
+static void nip_sound_within ( nip_t *n );
+
+/* The sound that goes with the entry i of the playlist of the picture, whose
+ * segment waits at j: its place among those that wait, or what became of it.
+ * The playlist of the sound need not count like that of the picture. The
+ * segment with the same number is taken if it starts with the picture (within
+ * half of its length). Otherwise it is the one that does, which also tells how
+ * far apart the two count. If the addresses contain the time (DASH), the
+ * nearest time counts: the two are not cut at exactly the same time. */
+static int
+nip_sound_of ( nip_t *n, int i, int j )
+{
+  const hls_media_t *md = &n->trk[0].list.media;
+  const hls_segment_t *sg = &md->segment[i];
+  nip_list_t *l = &n->trk[1].list;
+  const hls_segment_t *s;
+  const int times = md->by_time && l->media.by_time;
+  const int64_t half = (int64_t)(sg->ms ? sg->ms : 1000) * 45;
+  int64_t least = (int64_t)(sg->ms ? sg->ms : 1000) * 500 + 1;
+  int64_t d;
+  uint64_t at;
+  uint64_t start;
+  int timed;
+  int apart = 0;
+  int e = -1;
+  int p = -1;
+  int k;
+  int q;
+
+  for (k = 0; k < l->media.nsegments; k++) {
+    s = &l->media.segment[k];
+    if (!times) {
+      if (nip_seq(l, k) == sg->seq)
+        e = k;
+    } else if ((d = s->seq > sg->seq ? s->seq - sg->seq : sg->seq - s->seq) < least) {
       least = d;
-      best = k;
+      e = k;
     }
   }
-  return best;
+  if (e >= 0) {
+    p = nip_pending_find(n, l->media.segment[e].url);
+    if (p == j) {               /* (it lists the segments of the picture) */
+      nip_sound_within(n);
+      return NIP_SOUND_NONE;
+    }
+    if (l->media.segment[e].encrypted)
+      return NIP_SOUND_NONE;
+  }
+  timed = !times && nip_start(n, 0, j, &at);
+  if (p >= 0 && timed && nip_start(n, 1, p, &start) && nip_distance(start, at) > half) {
+    apart = 1;
+    p = e = -1;
+    l->mapped = 0;
+  }
+  if (p < 0 && timed) {
+    least = half + 1;
+    for (k = 0; k < l->media.nsegments; k++) {
+      s = &l->media.segment[k];
+      if (s->encrypted || (q = nip_pending_find(n, s->url)) < 0 || q == j || !nip_start(n, 1, q, &start) ||
+          (d = nip_distance(start, at)) >= least)
+        continue;
+      least = d;
+      p = q;
+      e = k;
+      l->shift = s->seq - sg->seq;
+    }
+  }
+  if (p >= 0) {
+    l->mapped = 1;
+    return p;
+  }
+  /* (it comes beside the picture: wait for it until a later one is here) */
+  if (!nip_later_waits(n, md, i) && !(e >= 0 && (times || l->mapped) && nip_later_waits(n, &l->media, e)))
+    return NIP_SOUND_AWAITED;
+  if (apart && !n->trk[1].gap)
+    nip_log(n, 4, "nip: %s: the sound of the number %lld does not start with the picture: it is left out",
+            n->name[0] ? n->name : "service", (long long)sg->seq);
+  return NIP_SOUND_LOST;
 }
 
-/* MP4 fragments: what waits and has its turn goes out, the segments in the order of the
- * media playlist. One that the playlist had before one that waits and that
- * did not come is lost - the next goes */
+/* MP4 fragments mean nothing without their initialisation segment, and
+ * something wrong with that of another presentation, so they wait for it. If
+ * it only may have changed, or if that of the sound is missing at the start,
+ * they wait until there are a few of them: it need not come at all. */
+static int
+nip_init_awaited ( const nip_t *n )
+{
+  const hls_media_t *md = &n->trk[0].list.media;
+  const int sound = n->trk[1].list.url[0] != '\0';
+  int waits = 0;
+  int i;
+
+  if (!n->trk[0].have_init)
+    return 1;
+  if (!n->trk[0].init_next && !(sound && (n->trk[1].init_next || (!n->trk[1].have_init && !n->started))))
+    return 0;
+  for (i = 0; i < md->nsegments; i++)
+    waits += nip_pending_find(n, md->segment[i].url) >= 0;
+  return waits < NIP_NEWS;
+}
+
+/* What waits goes out when it is its turn, in the order of the playlist of the
+ * picture. A segment that is missing while a later one is here was lost, and
+ * the next one goes out. An encrypted one does not go out, but is not lost. */
 static void
 nip_emit_mp4 ( nip_t *n )
 {
-  const hls_media_t *md = &n->trk[0].media;
-  const hls_media_t *ad = &n->trk[1].media;
+  const hls_media_t *md = &n->trk[0].list.media;
   const hls_segment_t *sg;
-  const int audio = n->trk[1].url[0] != '\0';
+  int with;
   int i;
   int j;
-  int k;
-  int ja;
+  int s;
 
-  /* (MP4 fragments say nothing without what their initialisation says) */
-  if (!n->trk[0].have_init || (audio && !n->trk[1].have_init && !n->started))
+  if (nip_init_awaited(n))
     return;
   for (i = 0; i < md->nsegments; i++) {
     sg = &md->segment[i];
     if (n->started && sg->seq < n->next_seq)
       continue;
+    if (sg->encrypted) {
+      if (n->started) {
+        n->gap = 1;
+        n->next_seq = sg->seq + 1;
+      }
+      continue;
+    }
     j = nip_pending_find(n, sg->url);
+    if (j < 0 && !n->started)
+      continue;                 /* (the first that is here begins) */
+    if (j < 0 && !nip_later_waits(n, md, i))
+      return;                   /* it may still come */
+    if (n->started && !md->by_time && sg->seq > n->next_seq) {
+      n->st.lost++;
+      n->gap = 1;
+      if (sg->seq > n->next_seq + 1)
+        nip_log(n, 4, "nip: %s: nothing goes out for the numbers %lld to %lld (no list has them)",
+                n->name[0] ? n->name : "service", (long long)n->next_seq, (long long)(sg->seq - 1));
+      else
+        nip_log(n, 4, "nip: %s: nothing goes out for the segment of the number %lld (its list does not have it)",
+                n->name[0] ? n->name : "service", (long long)n->next_seq);
+      n->next_seq = sg->seq;
+    }
     if (j < 0) {
-      /* not here: the newest may still come; before the start the first
-       * that is here begins */
-      if (!n->started || !nip_later_waits(n, md, i))
-        continue;
       n->st.lost++;
       nip_gone(n, sg->url);
-      nip_done_add(n, sg->url);
+      n->gap = 1;
       n->next_seq = sg->seq + 1;
       continue;
     }
-    {
-      /* its audio: a segment of the other list */
-      ja = -1;
-      if (audio && n->trk[1].have) {
-        k = nip_audio_of(ad, md, sg);
-        if (k < ad->nsegments) {
-          ja = nip_pending_find(n, ad->segment[k].url);
-          /* (the segment of the video itself: no audio of its own) */
-          if (ja == j)
-            ja = -1;
-          /* (it comes beside the video: waited for until a later one is here) */
-          if (ja < 0 && !nip_later_waits(n, ad, k) && !nip_later_waits(n, md, i))
-            return;
-        } else if (!nip_later_waits(n, md, i)) {
-          return;               /* its list does not have it yet */
-        }
-      } else if (audio && !nip_later_waits(n, md, i)) {
+    s = NIP_SOUND_NONE;
+    if (n->trk[1].list.url[0] != '\0') {
+      if ((s = nip_sound_of(n, i, j)) == NIP_SOUND_AWAITED)
         return;
-      }
-      if (audio && ja < 0)
-        n->st.lost++;
-      nip_segment_mp4(n, n->pending[j].data, n->pending[j].len,
-                      ja >= 0 ? n->pending[ja].data : NULL, ja >= 0 ? n->pending[ja].len : 0);
-      if (ja >= 0) {
-        nip_done_add(n, n->pending[ja].url);
-        nip_pending_drop(n, ja);
-        j = nip_pending_find(n, sg->url);
-      }
+      n->st.lost += s == NIP_SOUND_LOST;
+      n->trk[1].gap |= s < 0;
     }
-    if (j >= 0)
-      nip_pending_drop(n, j);
-    nip_done_add(n, sg->url);
-    n->segments++;
-    n->started = 1;
+    /* (its sound: in a segment of its own, or in that of the picture) */
+    with = n->trk[1].list.url[0] != '\0' ? s : n->trk[1].have_init ? j : -1;
+    nip_segment_mp4(n, n->pending[j].data, n->pending[j].len,
+                    with >= 0 ? n->pending[with].data : NULL, with >= 0 ? n->pending[with].len : 0);
+    if (s >= 0) {
+      nip_pending_done(n, s);
+      j = nip_pending_find(n, sg->url);
+    }
+    nip_pending_done(n, j);
+    nip_went_out(n);
     n->next_seq = sg->seq + 1;
   }
 }
 
-/* the lists of the service by their numbers as the variant taken counts:
- * the one of its variant (0), of its audio (1), of the other variants (2
- * on) - *shift what is taken off a number of it; NULL for another variant
- * whose numbers are not known (its segments wait until they are old) */
-static const hls_media_t *
-nip_list ( const nip_t *n, int k, uint64_t *shift )
-{
-  *shift = 0;
-  if (k < 2)
-    return &n->trk[k].media;
-  if (!nip_alt_known(&n->alt[k - 2]))
-    return NULL;
-  *shift = n->alt[k - 2].shift;
-  return &n->alt[k - 2].media;
-}
-
-/* a segment that waits has its turn yet: a list has it with a number that
- * is not past */
+/* A segment that waits: 1 its turn is still to come, -1 it will not go out
+ * (its number is past, or it is encrypted), 0 no playlist says anything about
+ * it. If it has the name of another one that went out, the number the
+ * playlists have for that name does not count: it belongs to the other one. */
 static int
-nip_pending_due ( const nip_t *n, int j )
+nip_turn ( const nip_t *n, int j )
 {
-  const hls_media_t *l;
-  uint64_t shift;
-  int k;
+  const nip_list_t *l;
+  int turn = 0;
   int i;
+  int k;
 
-  for (k = 0; k < 2 + n->nalt; k++) {
-    if ((l = nip_list(n, k, &shift)) == NULL)
-      continue;
-    for (i = 0; i < l->nsegments; i++)
-      if (l->segment[i].seq - shift >= n->next_seq && nip_same(n->pending[j].url, l->segment[i].url))
+  for (k = 0; k < 2 + n->nalt; k++)
+    for (l = nip_list(n, k), i = 0; i < l->media.nsegments; i++) {
+      if (!nip_same(n->pending[j].url, l->media.segment[i].url))
+        continue;
+      if (l->media.segment[i].encrypted)
+        turn = -1;
+      else if (l->mapped && (!n->started || nip_seq(l, i) >= n->next_seq))
         return 1;
-  }
-  return 0;
+      else if (l->mapped && !n->pending[j].again)
+        turn = -1;
+    }
+  return turn;
 }
 
-/* what waits and has its turn goes out, and what will not go any more is
- * given up */
+/* What waits goes out when it is its turn, and what will not go out any more
+ * is given up: a file that was taken but has not come whole for a long time
+ * (of one that was sent before this began, only the listing comes), a segment
+ * whose number is past, and one that is still in no playlist after that time,
+ * or only in one whose way of counting is not known. This also happens while
+ * no playlist comes. */
 static void
 nip_emit ( nip_t *n )
 {
-  const hls_media_t *l;
-  uint64_t shift;
-  int i;
+  int turn;
   int j;
-  int k;
 
-  if (n->trk[0].have) {
-    if (nip_fmp4(n))
-      nip_emit_mp4(n);
-    else
-      nip_emit_ts(n);
-  }
-  /* a segment that was taken and did not come whole for long will not come
-   * any more (of one that was sent before this began only its listing
-   * comes), and one that came whole and that no list has by then, or only
-   * with a number that is past (or that of a variant whose numbers are not
-   * known), is none that goes out - also while no playlist came */
+  if (n->fmp4)
+    nip_emit_mp4(n);
+  else
+    nip_emit_ts(n);
   flute_forget(n->flute, nip_overtaken, n);
-  for (j = n->npending - 1; j >= 0; j--)
-    if (n->pending[j].since + NIP_STALE <= NIP_NOW(n) && !nip_pending_due(n, j))
+  for (j = n->npending - 1; j >= 0; j--) {
+    turn = nip_turn(n, j);
+    if (turn < 0 || (turn == 0 && n->pending[j].since + NIP_STALE <= NIP_NOW(n)))
       nip_pending_drop(n, j);
-  /* what waits and is older than what went out will never go */
-  for (k = 0; k < 2 + n->nalt; k++) {
-    if ((l = nip_list(n, k, &shift)) == NULL)
-      continue;
-    for (j = n->npending - 1; j >= 0; j--)
-      for (i = 0; n->started && i < l->nsegments; i++)
-        if (l->segment[i].seq - shift < n->next_seq && nip_same(n->pending[j].url, l->segment[i].url)) {
-          nip_pending_drop(n, j);
-          break;
-        }
   }
 }
 
-/* a file beside a media playlist (the playlist names a segment when it is
- * whole, not before: it is taken by where it is) */
-static int
-nip_beside ( const char *playlist, const char *location )
+/* the extension of an address, "" none */
+static void
+nip_ext_of ( const char *url, char *ext, size_t len )
 {
-  const char *a = nip_tail(playlist);
-  const char *b = nip_tail(location);
-  const char *e = strrchr(a, '/');
+  const char *e = url + strcspn(url, "?");
+  const char *p = e;
 
-  if (playlist[0] == '\0' || e == NULL)
-    return 0;
-  return !strncmp(a, b, (size_t)(e - a) + 1) && strchr(b + (e - a) + 1, '/') == NULL;
+  while (p > url && p[-1] != '.' && p[-1] != '/')
+    p--;
+  nip_copyn(ext, len, p, p > url && p[-1] == '.' ? (size_t)(e - p) : 0);
 }
 
-/* a file where the segments of a media playlist are: beside the playlist,
- * or beside the segments it names - those may lie in a directory of their
- * own ("480p/1796414447.m4s", SES on 19.2E) */
-static int
-nip_beside_media ( const char *playlist, const hls_media_t *md, const char *location )
-{
-  if (nip_beside(playlist, location))
-    return 1;
-  if (playlist[0] == '\0')
-    return 0;
-  if (md->map[0] != '\0' && nip_beside(md->map, location))
-    return 1;
-  return md->nsegments > 0 && nip_beside(md->segment[md->nsegments - 1].url, location);
-}
-
+/* Whether a file is a segment of the service: one that a playlist of it names
+ * and that is not encrypted, or one beside its segments with the same
+ * extension. (A variant that stands in may come in another session.) */
 static int
 nip_segment_wanted ( const nip_t *n, const char *location )
 {
+  static const char *const known[] = { "ts", "m4s", "mp4", "m4v", "m4a", "cmfv", "cmfa" };
+  const nip_list_t *l;
+  char ext[8];
+  char like[8];
+  int beside = 0;
+  size_t x;
   int i;
+  int k;
 
-  if (n->encrypted)
-    return 0;
-  if (!(nip_ext(location, ".ts") || nip_ext(location, ".m4s") || nip_ext(location, ".m4v") ||
-        nip_ext(location, ".m4a") || nip_ext(location, ".aac")))
-    return 0;
-  if (nip_beside_media(n->trk[0].url, &n->trk[0].media, location) ||
-      nip_beside_media(n->trk[1].url, &n->trk[1].media, location))
-    return 1;
-  for (i = 0; i < n->nalt; i++)
-    if (nip_beside_media(n->alt[i].url, &n->alt[i].media, location))
-      return 1;
-  return 0;
+  for (k = 0; k < 2; k++)
+    if (nip_same(n->trk[k].init_url, location))
+      return 0;
+  nip_ext_of(location, ext, sizeof(ext));
+  for (k = 0; k < 2 + n->nalt; k++) {
+    l = nip_list(n, k);
+    for (i = l->media.nsegments - 1; i >= 0; i--)
+      if (nip_same(l->media.segment[i].url, location))
+        return !l->media.segment[i].encrypted;
+    if (beside || !nip_beside_media(l->url, &l->media, location))
+      continue;
+    if (l->media.nsegments > 0) {
+      nip_ext_of(l->media.segment[l->media.nsegments - 1].url, like, sizeof(like));
+      beside = !strcasecmp(ext, like);
+    }
+    for (x = 0; l->media.nsegments == 0 && x < sizeof(known) / sizeof(known[0]); x++)
+      beside |= !strcasecmp(ext, known[x]);
+  }
+  return beside;
 }
 
 /* **************************************************************************
@@ -2141,6 +2873,12 @@ static int
 nip_want_kind ( void *opaque, flute_file_t *f )
 {
   nip_t *n = opaque;
+  nip_guide_doc_t *doc;
+  nip_done_t *done;
+  nip_id_t id;
+  int init = 0;
+  int take = 0;
+  int same;
   int i;
   int j;
 
@@ -2184,44 +2922,46 @@ nip_want_kind ( void *opaque, flute_file_t *f )
     f->tag = (void *)(intptr_t)NIP_F_GUIDES;
     return 1;
   }
-  for (i = 0; i < n->ndocs; i++) {
-    nip_guide_doc_t *doc = &n->doc[i];
-    if (f->length > NIP_STORE_FILE || !(nip_same(doc->url, f->location) || nip_under(doc->url, f->location)))
-      continue;
+  if ((doc = nip_guide_listed(n, f)) != NULL) {
     /* (a length the table does not say comes with the first piece) */
-    if ((f->length != 0 && doc->length != f->length) || strcmp(doc->md5, f->md5) ||
-        !nip_same(doc->file, f->location)) {
-      /* (another file than the one read) */
-      nip_copy(doc->file, sizeof(doc->file), f->location);
-      nip_copy(doc->md5, sizeof(doc->md5), f->md5);
-      doc->length = f->length;
-      doc->packed = f->packed;
-      if (doc->read)
-        nip_guide_again(n);
-    }
-    if (nip_guide_try(n, doc))
+    if (!doc->whole)
+      doc->whole = nip_store_have(doc->file, doc->md5, doc->length) == 1000;
+    if (doc->whole)
       return 0;
     f->tag = (void *)(intptr_t)NIP_F_GUIDE;
     return FLUTE_PIECES;
   }
-  /* what the initialisation segments of its renditions say (they come in
-   * the session of the configuration, or in its own) */
-  for (i = 0; i < 2 && !n->encrypted; i++)
-    if (!n->trk[i].have_init && f->length <= NIP_PLAYLIST && nip_same(n->trk[i].init_url, f->location)) {
-      f->tag = (void *)(intptr_t)(i ? NIP_F_INIT2 : NIP_F_INIT);
-      return 1;
-    }
-  /* (a segment is told by its place beside a playlist of the service - a
-   * variant that stands in may come in another session) */
+  /* the initialisation segments of its streams (they come in the session of
+   * the configuration, or in its own): each is read once, and again when
+   * another file has the name, or may have it: its bytes will tell */
+  nip_id_of(&id, f);
+  for (i = 0; i < 2; i++) {
+    nip_track_t *t = &n->trk[i];
+    if (f->length > NIP_PLAYLIST || !nip_same(t->init_url, f->location))
+      continue;
+    init = 1;
+    same = t->init_sum != 0 ? nip_id_same(&t->init_id, &id) : -1;
+    if (same >= 0)
+      t->init_next = !same;
+    take |= same != 1 && !t->list.encrypted;
+  }
+  if (init) {
+    f->tag = (void *)(intptr_t)NIP_F_INIT;
+    return take;
+  }
   if (f->length <= NIP_SEGMENT && nip_segment_wanted(n, f->location)) {
-    /* (not one that waits already, or went out: a table lists it again) */
-    if (nip_pending_find(n, f->location) >= 0 || nip_done(n, f->location))
+    /* Not one that waits already or went out: the table only lists it again.
+     * Nor one that is past, unless another file went out under its name: then
+     * the number the playlists have for that name belongs to the other one. */
+    if ((j = nip_pending_find(n, f->location)) >= 0) {
+      if (nip_id_same(&n->pending[j].id, &id) == 1)
+        return 0;
+    } else if ((done = nip_done(n, f->location)) != NULL) {
+      if (nip_id_same(&done->id, &id) == 1)
+        return 0;
+    } else if (nip_past(n, f->location)) {
       return 0;
-    for (j = 0; j < 2; j++)
-      for (i = 0; n->started && i < n->trk[j].media.nsegments; i++)
-        if (n->trk[j].media.segment[i].seq < n->next_seq &&
-            nip_same(n->trk[j].media.segment[i].url, f->location))
-          return 0;
+    }
     f->tag = (void *)(intptr_t)(NIP_F_SEGMENT | (NIP_NOW(n) << 8));
     return 1;
   }
@@ -2247,9 +2987,32 @@ nip_want ( void *opaque, flute_file_t *f )
   return take;
 }
 
-/* the other variants of a presentation whose segments carry all of it (no
- * audio of its own beside them), the one of the highest rate first: what
- * stands in when a segment of the variant taken does not come */
+/* puts another playlist in this place of the service */
+static void
+nip_list_set ( nip_list_t *l, const char *url )
+{
+  memset(l, 0, sizeof(*l));
+  l->back = -1;
+  nip_copy(l->url, sizeof(l->url), url);
+}
+
+/* gives a stream of the service another playlist ("": none) */
+static void
+nip_track_set ( nip_track_t *t, const char *url )
+{
+  nip_list_set(&t->list, url);
+  mp4_track_clear(&t->mp4);
+  t->init_url[0] = '\0';
+  t->have_init = 0;
+  t->init_sum = 0;
+  t->init_next = 0;
+  t->lead = 0;
+  t->have_dts = 0;
+}
+
+/* the other variants of a presentation of transport stream segments, the one
+ * of the highest rate first: what stands in when a segment of the variant
+ * taken does not come */
 static void
 nip_alts ( nip_t *n, const hls_master_t *m, int taken )
 {
@@ -2262,8 +3025,7 @@ nip_alts ( nip_t *n, const hls_master_t *m, int taken )
   free(n->alt);
   n->alt = NULL;
   n->nalt = 0;
-  n->alt_now = -1;
-  if (n->trk[1].url[0] != '\0')
+  if (n->fmp4)
     return;
   for (i = 0; i < m->nvariants; i++)
     if (i != taken && m->variant[i].url[0] != '\0' && strcmp(m->variant[i].url, m->variant[taken].url))
@@ -2277,7 +3039,7 @@ nip_alts ( nip_t *n, const hls_master_t *m, int taken )
   if (count == 0 || (n->alt = calloc((size_t)count, sizeof(*n->alt))) == NULL)
     return;
   for (i = 0; i < count; i++) {
-    nip_copy(n->alt[i].url, sizeof(n->alt[i].url), m->variant[order[i]].url);
+    nip_list_set(&n->alt[i].list, m->variant[order[i]].url);
     n->alt[i].width = m->variant[order[i]].width;
     n->alt[i].height = m->variant[order[i]].height;
   }
@@ -2306,124 +3068,423 @@ nip_lang ( const char *lang, char out[4] )
       memcpy(out, two[i][1], 3);
 }
 
+/* The sound of the variant that was taken (MP4 fragments): the rendition of
+ * its group that the stage can make the most of, and of several such the
+ * default one, else the first. If it has no playlist of its own, or that of
+ * the variant, the sound is in the segments of the variant. */
+static void
+nip_sound ( nip_t *n )
+{
+  const hls_master_t *m = &n->masters[n->master].master;
+  const char *own = n->trk[0].list.url;
+  const hls_audio_t *best = NULL;
+  const hls_audio_t *a;
+  int most = 0;
+  int found;
+  int rank;
+  int i;
+
+  for (i = 0; n->group_id[0] != '\0' && i < m->naudios; i++) {
+    a = &m->audio[i];
+    if (strcmp(a->group, n->group_id))
+      continue;
+    rank = 3;
+    if (a->url[0] != '\0' && !nip_same(a->url, own)) {
+      rank = nip_rank(a->codecs);
+      found = nip_found_rank(n, a->url);
+      rank = found < rank ? found : rank;
+    }
+    if (rank > most || (rank == most && best != NULL && a->dflt && !best->dflt)) {
+      best = a;
+      most = rank;
+    }
+  }
+  nip_track_set(&n->trk[1], best != NULL && !nip_same(best->url, own) ? best->url : "");
+  nip_lang(best != NULL ? best->lang : "", n->trk[1].lang);
+}
+
+/* the sound is in the segments of the picture: what their initialisation
+ * segment says of it is read when that comes next */
+static void
+nip_sound_within ( nip_t *n )
+{
+  nip_track_set(&n->trk[1], "");
+  n->trk[0].init_sum = 0;
+  flute_ask_again(n->flute);
+}
+
 /* the service takes a variant of a presentation: its media playlist, the
  * audio rendition of its group when that has segments of its own, the
  * other variants to stand in */
 static void
-nip_take ( nip_t *n, const nip_master_t *m, int v )
+nip_take ( nip_t *n, const nip_master_t *m, int v, const nip_seen_t *seen )
 {
+  const hls_variant_t *var = &m->master.variant[v];
+  int beside = 0;
   int i;
 
-  for (i = 0; i < 2; i++) {
-    n->trk[i].url[0] = '\0';
-    n->trk[i].have = 0;
-    n->trk[i].media.nsegments = 0;
-    n->trk[i].init_url[0] = '\0';
-    n->trk[i].have_init = 0;
-  }
-  nip_copy(n->trk[0].url, sizeof(n->trk[0].url), m->master.variant[v].url);
+  nip_track_set(&n->trk[0], var->url);
+  nip_track_set(&n->trk[1], "");
+  n->trk[0].list.mapped = 1;
   n->master = (int)(m - n->masters);
   nip_copy(n->pres_url, sizeof(n->pres_url), m->url);
-  n->encrypted = 0;             /* (that was of what it had before: nip_media says it anew) */
-  /* its audio: the rendition of its group that is the default, else the
-   * first (one whose playlist is that of the variant is in its segments) */
-  for (i = 0; i < m->master.naudios; i++) {
-    const hls_audio_t *a = &m->master.audio[i];
-    if (a->url[0] == '\0' || strcmp(a->group, m->master.variant[v].audio) ||
-        nip_same(a->url, m->master.variant[v].url))
-      continue;
-    if (n->trk[1].url[0] == '\0' || a->dflt) {
-      nip_copy(n->trk[1].url, sizeof(n->trk[1].url), a->url);
-      nip_lang(a->lang, n->trk[1].lang);
-    }
-  }
+  nip_copy(n->group_id, sizeof(n->group_id), var->audio);
+  n->fmp4 = seen->fmp4;
+  n->started = 0;
+  n->have_last = 0;
+  n->from = 0;
+  n->gap = n->segments > 0;
+  if (n->fmp4)
+    nip_sound(n);
   nip_alts(n, &m->master, v);
   nip_names(n);
   flute_ask_again(n->flute);
   nip_log(n, 6, "nip: %s, %s variant %dx%d %.1f Mbit/s of %d%s", n->name[0] ? n->name : "service",
-          m->dash ? "DASH" : "HLS", m->master.variant[v].width, m->master.variant[v].height,
-          m->master.variant[v].bandwidth / 1e6, m->master.nvariants,
-          n->trk[1].url[0] ? ", audio in segments of its own" : "");
+          m->dash ? "DASH" : "HLS", var->width, var->height, var->bandwidth / 1e6, m->master.nvariants,
+          n->trk[1].list.url[0] ? ", audio in segments of its own" : "");
+  for (i = 0; !n->fmp4 && var->audio[0] != '\0' && i < m->master.naudios; i++)
+    beside |= !strcmp(m->master.audio[i].group, var->audio) && m->master.audio[i].url[0] != '\0' &&
+              !nip_same(m->master.audio[i].url, var->url);
+  if (beside && !n->apart)
+    nip_log(n, 5, "nip: %s: it has audio in transport stream segments of its own: that is not put into this one",
+            n->name[0] ? n->name : "service");
+  n->apart |= beside;
 }
 
-/* what the service plays: the presentation whose master playlist names a
- * media playlist of its session as a variant - the master may come in
- * another session -, of its variants there the one of the highest rate. The
- * variant taken stays once something of it went out (the rates of a master
- * change with every edition). Until then one of a higher rate that is seen
- * takes its place, and of a presentation that comes as HLS and as DASH the
- * kind asked for takes the place of the other one: which one was seen
- * first is by chance */
+/* What the service plays: the presentation whose master playlist names a
+ * media playlist of its session as a variant (the master may come in another
+ * session). Of its variants there, the one the stage can make the most of is
+ * taken, and of several such the one with the highest rate. The variant taken
+ * stays once something of it went out, as the rates of a master change with
+ * every edition. Until then a better one that is seen takes its place. Of a
+ * presentation that comes as HLS and as DASH, the kind asked for replaces the
+ * other one, as which one is seen first is a matter of chance. When no manifest
+ * names the variant any more, or the manifest that did no longer comes, and its
+ * playlist stands still while that of another one goes on, the service goes on
+ * with the other one. */
 static void
 nip_choose ( nip_t *n )
 {
+  const char *own = n->trk[0].list.url;
+  const hls_variant_t *var;
+  const nip_seen_t *seen = NULL;
+  const nip_seen_t *sn;
+  nip_master_t *best = NULL;
   nip_master_t *m;
-  const hls_variant_t *cur = NULL;
-  int other = 0;
-  int best = -1;
+  uint32_t rate = 0;
+  int rank = -1;
+  int most = -1;
   int bv = -1;
+  int gone = 0;
+  int other = 0;
+  int r;
   int v;
   int i;
 
   if (n->me == NULL)
     return;
-  if (n->trk[0].url[0] != '\0') {
-    if (n->started || n->master < 0)
-      return;
+  if (own[0] != '\0') {
     m = &n->masters[n->master];
+    sn = nip_seen(n->me, own);
+    /* (several variants may share one playlist, each with another sound) */
+    for (v = 0; v < m->master.nvariants; v++) {
+      var = &m->master.variant[v];
+      if (!nip_same(var->url, own))
+        continue;
+      r = sn != NULL ? nip_variant_rank(n, var, sn) : 3;
+      if (r > rank || (r == rank && var->bandwidth > rate)) {
+        rank = r;
+        rate = var->bandwidth;
+      }
+    }
+    gone = rank < 0 || m->since + NIP_STALE <= NIP_NOW(n);
     /* (the kind not asked for: left for its twin, whatever the rates) */
-    other = (m->dash != NULL) != n->prefer_dash && nip_twin(n, m, n->me);
-    for (v = 0; !other && v < m->master.nvariants; v++)
-      if (nip_same(m->master.variant[v].url, n->trk[0].url))
-        cur = &m->master.variant[v];
-    /* (what it has is not a variant of its master any more, or it was taken
-     * anew often enough: rates that go up and down must not keep it from
-     * starting) */
-    if (!other && (cur == NULL || n->retaken >= NIP_RETAKES))
+    other = !n->started && (m->dash != NULL) != n->prefer_dash && nip_twin(n, m, n->me);
+    /* (or it was taken anew often enough: rates that go up and down must not
+     * keep it from starting) */
+    if (!gone && (n->started || (!other && n->retaken >= NIP_RETAKES)))
       return;
   }
   for (i = 0; i < n->nmasters; i++) {
     m = &n->masters[i];
-    if ((v = nip_variant(n, m, n->me, NULL, NULL)) < 0)
+    if (gone && rank >= 0 && i == n->master)
+      continue;
+    if ((v = nip_variant(n, m, n->me, gone ? NIP_NEWS : 0, NULL, &sn)) < 0)
       continue;
     /* (of one that comes as HLS and as DASH, the kind asked for) */
     if (nip_twin(n, m, n->me) && (m->dash != NULL) != n->prefer_dash)
       continue;
-    if (best < 0 || m->master.variant[v].bandwidth > n->masters[best].master.variant[bv].bandwidth) {
-      best = i;
+    var = &m->master.variant[v];
+    r = nip_variant_rank(n, var, sn);
+    if (r > most || (r == most && var->bandwidth > best->master.variant[bv].bandwidth)) {
+      best = m;
       bv = v;
+      most = r;
+      seen = sn;
     }
   }
-  if (best < 0)
+  if (best == NULL)
     return;
-  if (cur != NULL) {
-    if (n->masters[best].master.variant[bv].bandwidth <= cur->bandwidth)
+  if (gone) {
+    nip_log(n, 4, "nip: %s: its variant is not sent any more: it goes on with another one",
+            n->name[0] ? n->name : "service");
+  } else if (own[0] != '\0' && !other) {
+    if (most < rank || (most == rank && best->master.variant[bv].bandwidth <= rate))
       return;
     n->retaken++;
   }
-  nip_take(n, &n->masters[best], bv);
+  nip_take(n, best, bv, seen);
 }
 
-/* the presentation began anew: it begins again with the first segment that
- * is here */
+/* The presentation began anew: it goes on with the first of its segments that
+ * is here, and how the other playlists count is learnt again. Its segments and
+ * initialisation segments may have the names of earlier ones. The segments
+ * that went out are therefore forgotten, and the initialisation segments
+ * looked at again. What came before its first segment belongs to the old
+ * presentation, except for what starts at the same time: the sound, or another
+ * variant. */
 static void
 nip_anew ( nip_t *n )
 {
+  const hls_media_t *md = &n->trk[0].list.media;
+  const int64_t half = (int64_t)(md->segment[0].ms ? md->segment[0].ms : 1000) * 45;
+  uint64_t at;
+  uint64_t start;
+  int64_t d;
+  int first = -1;
+  int with;
+  int i;
+  int j;
   int k;
 
   nip_log(n, 4, "nip: %s: its presentation started anew", n->name[0] ? n->name : "service");
   n->started = 0;
   n->have_last = 0;
-  n->alt_now = -1;
-  /* (its segments may have the names of those that went out before:
-   * those are forgotten, and the next one that goes out is the first
-   * that is looked at) */
+  n->from = 0;
+  n->gap = 1;
   n->ndone = 0;
   n->donepos = 0;
-  /* (what the numbers of the other variants are is learnt anew) */
-  for (k = 0; k < n->nalt; k++)
-    n->alt[k].mapped = 0;
-  nip_cc_gap(n);
+  for (k = 0; k < 2 + n->nalt; k++) {
+    nip_list_t *l = k < 2 ? &n->trk[k].list : &n->alt[k - 2].list;
+    l->mapped = k == 0;
+    l->shift = 0;
+    l->news = 0;
+  }
+  for (k = 0; k < 2; k++) {
+    n->trk[k].lead = 0;
+    n->trk[k].have_dts = 0;
+    n->trk[k].init_next = n->trk[k].init_sum != 0;
+  }
+  flute_ask_again(n->flute);
+  for (i = 0; i < md->nsegments && first < 0; i++)
+    if (!md->segment[i].encrypted)
+      first = nip_pending_find(n, md->segment[i].url);
+  if (first < 0 || !nip_start(n, 0, first, &at))
+    return;
+  for (j = first - 1; j >= 0; j--) {
+    for (with = 0, k = 0; k < 2 && !with; k++)
+      if (nip_start(n, k, j, &start)) {
+        d = nip_apart(start, at);
+        with = d > -half && d < NIP_ELSEWHERE;
+      }
+    if (!with)
+      nip_pending_drop(n, j);
+  }
+}
+
+/* An edition of a playlist ends before the one that was read last. It belongs
+ * to another presentation when the two have different names for its last
+ * number, or when its newest segment is new: nothing with that name went out,
+ * or another file with that name waits. Otherwise it is an old edition that
+ * was sent once more, until the next one goes on from it. */
+static int
+nip_went_back ( nip_t *n, const nip_list_t *l, const hls_segment_t *newest )
+{
+  int known = 0;
+  int i;
+  int j;
+
+  for (i = 0; i < l->media.nsegments; i++) {
+    if (nip_same(l->media.segment[i].url, newest->url)) {
+      known = 1;
+      if (l->media.segment[i].seq == newest->seq)
+        return 0;
+    } else if (l->media.segment[i].seq == newest->seq) {
+      return 1;
+    }
+  }
+  j = nip_pending_find(n, newest->url);
+  if (j >= 0 && n->pending[j].again)
+    return 1;
+  if (!known && nip_done(n, newest->url) == NULL)
+    return 1;
+  return l->back >= 0 && newest->seq > l->back;
+}
+
+/* The playlist k of the service (nip_list) has a new edition. One without
+ * segments says nothing. If its numbers begin anew and the service counts by
+ * them, the presentation has begun anew. If it does not count by them, only
+ * how this playlist counts is learnt again. anew: it is known already that
+ * they did. */
+static void
+nip_edition ( nip_t *n, int k, const hls_media_t *md, int anew )
+{
+  nip_list_t *l = k < 2 ? &n->trk[k].list : &n->alt[k - 2].list;
+  nip_track_t *t = k < 2 ? &n->trk[k] : NULL;
+  const int by = k == 0 || (k == n->from && !n->trk[0].list.mapped);
+  const hls_segment_t *newest;
+  int64_t last;
+  int jumped = 0;
+
+  /* (nothing but a transport stream stands in for one) */
+  if (md->nsegments == 0 || (k > 1 && (nip_fmp4(md) || nip_packed(md))))
+    return;
+  newest = &md->segment[md->nsegments - 1];
+  if (l->media.nsegments > 0) {
+    last = l->media.segment[l->media.nsegments - 1].seq;
+    if (md->by_time != l->media.by_time) {
+      anew = 1;
+    } else if (newest->seq < last && !anew) {
+      if (!nip_went_back(n, l, newest)) {
+        l->back = newest->seq;
+        return;
+      }
+      anew = 1;
+    }
+    jumped = !md->by_time && md->segment[0].seq > last + 1;
+    l->news += newest->seq > last;
+  }
+  l->back = -1;
+  l->media = *md;
+  if (k == 0)
+    n->fmp4 = nip_fmp4(md);
+  if (anew && by && n->started) {
+    nip_anew(n);
+  } else if ((anew || jumped) && !by) {
+    l->mapped = 0;
+    l->shift = 0;
+  }
+  /* (the service waits for its variant, whose playlist stands still, and
+   * nothing says how this one counts: it begins anew with what is here) */
+  if (k > 1 && n->started && !l->mapped && l->news >= NIP_NEWS && n->trk[0].list.news == 0)
+    nip_anew(n);
+  if (t == NULL)
+    return;
+  /* (encrypted: no key is to be had here - nothing is made of it) */
+  if (newest->encrypted != l->encrypted) {
+    l->encrypted = newest->encrypted;
+    if (l->encrypted)
+      nip_log(n, 4, "nip: %s%s is encrypted (%s): nothing is made of it", k ? "the sound of " : "",
+              n->name[0] ? n->name : "the service",
+              strchr(l->url, '#') ? "ContentProtection" : "EXT-X-KEY");
+    else
+      nip_log(n, 4, "nip: %s%s is not encrypted any more", k ? "the sound of " : "",
+              n->name[0] ? n->name : "the service");
+    flute_ask_again(n->flute);
+  }
+  if (md->map[0] != '\0' && strcmp(md->map, t->init_url)) {
+    nip_copy(t->init_url, sizeof(t->init_url), md->map);
+    t->have_init = 0;
+    t->init_sum = 0;
+    t->init_next = 0;
+    flute_ask_again(n->flute);
+  }
+}
+
+/* whether the manifest names the playlist */
+static int
+nip_names_it ( const nip_master_t *m, const char *url )
+{
+  int k;
+
+  for (k = 0; k < m->master.nvariants; k++)
+    if (nip_same(m->master.variant[k].url, url))
+      return 1;
+  for (k = 0; k < m->master.naudios; k++)
+    if (nip_same(m->master.audio[k].url, url))
+      return 1;
+  return 0;
+}
+
+/* ... and whether any manifest does */
+static int
+nip_in_master ( const nip_t *n, const char *url )
+{
+  int i;
+
+  for (i = 0; i < n->nmasters; i++)
+    if (nip_names_it(&n->masters[i], url))
+      return 1;
+  return 0;
+}
+
+/* A media playlist came in a session: notes what its segments are, and that it
+ * went on. When there is no room for another one, one that no manifest names
+ * makes room: a sender may go on giving its playlists new names. */
+static void
+nip_seen_note ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t *md, int dash )
+{
+  const hls_segment_t *newest = &md->segment[md->nsegments - 1];
+  const int own = nip_same(location, n->trk[0].list.url);
+  nip_seen_t *sn = NULL;
+  int i;
+  int k;
+
+  for (i = 0; i < s->nmedia && sn == NULL; i++)
+    if (nip_same(s->media[i].url, location))
+      sn = &s->media[i];
+  if (sn == NULL) {
+    if (dash ? s->ndash < DASH_REPS : s->nmedia - s->ndash < NIP_SESSION_MEDIA) {
+      sn = &s->media[s->nmedia++];
+      s->ndash += dash;
+    }
+    for (i = 0; i < s->nmedia && sn == NULL; i++)
+      if (s->media[i].dash == dash && !nip_in_master(n, s->media[i].url) &&
+          !nip_same(s->media[i].url, n->trk[0].list.url))
+        sn = &s->media[i];
+    if (sn == NULL)
+      return;
+    memset(sn, 0, sizeof(*sn));
+    nip_copy(sn->url, sizeof(sn->url), location);
+    sn->dash = (uint8_t)dash;
+    sn->last = -1;
+  }
+  sn->fmp4 = (uint8_t)nip_fmp4(md);
+  sn->packed = (uint8_t)nip_packed(md);
+  sn->encrypted = newest->encrypted != 0;
+  if (sn->last == newest->seq)
+    return;
+  sn->last = newest->seq;
+  sn->went++;
+  for (i = 0; own && i < n->nsessions; i++)
+    for (k = 0; k < n->sessions[i].nmedia; k++)
+      n->sessions[i].media[k].went = 0;
+}
+
+/* A playlist came that belongs to the presentation of the service, but to a
+ * variant or a rendition that is not taken. Those of its segments that wait
+ * only lie beside the ones that are taken, and are not needed. (The same
+ * presentation in the other kind, HLS or DASH, names the very segments the
+ * service waits for, and earlier. A playlist that shares a segment with one of
+ * the service may share all of them.) */
+static void
+nip_not_needed ( nip_t *n, const char *location, const hls_media_t *md )
+{
+  int i;
+  int j;
+  int k;
+
+  if (n->master < 0 || !nip_names_it(&n->masters[n->master], location))
+    return;
+  for (k = 0; k < 2; k++)
+    if (n->trk[k].list.url[0] != '\0' && n->trk[k].list.media.nsegments == 0)
+      return;
+  for (i = 0; i < md->nsegments; i++)
+    if (nip_named(n, md->segment[i].url))
+      return;
+  for (i = 0; i < md->nsegments; i++)
+    if ((j = nip_pending_find(n, md->segment[i].url)) >= 0)
+      nip_pending_done(n, j);
 }
 
 /* a media playlist of a session (location; md what it lists) - or the
@@ -2434,63 +3495,23 @@ nip_anew ( nip_t *n )
 static void
 nip_media ( nip_t *n, nip_session_t *s, const char *location, const hls_media_t *md, int dash, int anew )
 {
-  nip_seen_t *sn;
-  uint64_t before;
-  uint64_t last;
-  int had;
-  int i;
+  int ours = 0;
+  int k;
 
-  if (nip_seen(s, location) == NULL && md->nsegments > 0 &&
-      (dash ? s->ndash < DASH_REPS : s->nmedia - s->ndash < NIP_SESSION_MEDIA)) {
-    sn = &s->media[s->nmedia++];
-    s->ndash += dash;
-    nip_copy(sn->url, sizeof(sn->url), location);
-    sn->fmp4 = md->map[0] != '\0' || nip_ext(md->segment[0].url, ".m4s");
-    sn->encrypted = md->encrypted != 0;
-  }
+  if (md->nsegments > 0)
+    nip_seen_note(n, s, location, md, dash);
   if (n->port == 0)
     return;
   nip_choose(n);
-  for (i = 0; i < 2; i++) {
-    nip_track_t *t = &n->trk[i];
-    if (!nip_same(location, t->url))
-      continue;
-    before = t->have ? t->media.segment[0].seq : 0;
-    t->media = *md;
-    t->have = t->media.nsegments > 0;
-    /* (its numbers went back behind what the list had: the sender started
-     * the presentation anew - it begins again with the first that is here) */
-    if (n->started && (anew || (i == 0 && t->have && t->media.segment[t->media.nsegments - 1].seq < before)))
-      nip_anew(n);
-    /* (encrypted: no key is to be had here - nothing is made of it) */
-    if (t->media.encrypted && !n->encrypted) {
-      n->encrypted = 1;
-      nip_log(n, 4, "nip: %s is encrypted (%s): nothing is made of it", n->name[0] ? n->name : "the service",
-              strchr(location, '#') ? "ContentProtection" : "EXT-X-KEY");
+  for (k = 0; k < 2 + n->nalt; k++)
+    if (nip_same(location, nip_list(n, k)->url)) {
+      nip_edition(n, k, md, anew);
+      ours = 1;
     }
-    if (t->media.map[0] != '\0' && strcmp(t->media.map, t->init_url)) {
-      nip_copy(t->init_url, sizeof(t->init_url), t->media.map);
-      t->have_init = 0;
-      flute_ask_again(n->flute);
-    }
+  if (ours)
     nip_emit(n);
-  }
-  for (i = 0; i < n->nalt; i++) {
-    nip_alt_t *a = &n->alt[i];
-    if (!nip_same(location, a->url))
-      continue;
-    had = a->have;
-    before = had ? a->media.segment[0].seq : 0;
-    last = had ? a->media.segment[a->media.nsegments - 1].seq : 0;
-    a->media = *md;
-    /* (one that is something else than segments of a TS as they are stands in for nothing) */
-    a->have = a->media.nsegments > 0 && !a->media.encrypted && a->media.map[0] == '\0';
-    /* (its numbers do not go on from those it had - its packager started
-     * anew, or they jumped: how it counts is learnt anew) */
-    if (!a->have || (had && (a->media.segment[0].seq < before || a->media.segment[0].seq > last + 1)))
-      a->mapped = 0;
-    nip_emit(n);
-  }
+  else
+    nip_not_needed(n, location, md);
 }
 
 /* the address a representation of an MPD is known by, as a variant or a
@@ -2521,6 +3542,7 @@ nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
 
   if (nip_session(n, f->group, f->port, 1) == NULL || (m = nip_master(n, f->location, 1)) == NULL)
     return;
+  m->since = NIP_NOW(n);
   if ((d = malloc(sizeof(*d))) == NULL)
     return;
   dash_mpd(txt, len, f->location, d);
@@ -2564,6 +3586,7 @@ nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
       nip_rep_url(m, r, a->url, sizeof(a->url));
       nip_copy(a->group, sizeof(a->group), "audio");
       nip_copy(a->lang, sizeof(a->lang), r->lang);
+      nip_copy(a->codecs, sizeof(a->codecs), r->codecs);
       a->dflt = r->main;
       audios++;
     }
@@ -2574,54 +3597,24 @@ nip_mpd ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
     nip_choose(n);
 }
 
-/* the file a table tells for a segment that is listed already is another
- * one: not the same sent again, and not one whose length was not known */
-static int
-nip_rep_other ( const struct nip_rep_file *was, const flute_file_t *f )
-{
-  if (was->toi == f->toi)
-    return 0;
-  if (was->md5[0] != '\0' && f->md5[0] != '\0')
-    return strncmp(was->md5, f->md5, sizeof(was->md5) - 1) != 0;
-  return was->length != 0 && f->length != 0 && was->length != f->length;
-}
-
-/* The file a table tells for a segment is the one that was told before: the
- * same object, or one with the same checksum. */
-static int
-nip_rep_same ( const struct nip_rep_file *was, const flute_file_t *f )
-{
-  return was->toi == f->toi ||
-         (was->md5[0] != '\0' && f->md5[0] != '\0' && !strncmp(was->md5, f->md5, sizeof(was->md5) - 1));
-}
-
-static void
-nip_rep_file ( struct nip_rep_file *rf, const flute_file_t *f )
-{
-  rf->toi = f->toi;
-  rf->length = f->length;
-  nip_copy(rf->md5, sizeof(rf->md5), f->md5);
-}
-
 /* Remember a segment that is older than the list: one that leaves the list
- * at its front, or one that came too late to get into it. The caller fills
- * in the file that is returned. */
-static struct nip_rep_file *
-nip_rep_past_add ( nip_rep_t *rp, uint64_t seq )
+ * at its front, or one that came too late to get into it. */
+static void
+nip_rep_past_add ( nip_rep_t *rp, int64_t seq, const nip_id_t *file )
 {
   struct nip_rep_past *pa = &rp->past[rp->pastpos];
 
   pa->seq = seq;
+  pa->file = *file;
   rp->pastpos = (rp->pastpos + 1) % NIP_REP_PAST;
   if (rp->npast < NIP_REP_PAST)
     rp->npast++;
-  return &pa->file;
 }
 
 /* The file of a segment older than the list, or NULL when the segment is
  * not remembered. */
-static struct nip_rep_file *
-nip_rep_past_find ( nip_rep_t *rp, uint64_t seq )
+static nip_id_t *
+nip_rep_past_find ( nip_rep_t *rp, int64_t seq )
 {
   int i;
 
@@ -2636,7 +3629,7 @@ nip_rep_past_find ( nip_rep_t *rp, uint64_t seq )
  * listed it late - after a break in reception, or because the table is not
  * sorted by number. That is no sign of a restart. */
 static int
-nip_rep_late ( const nip_rep_t *rp, const flute_file_t *f, uint64_t seq )
+nip_rep_late ( const nip_rep_t *rp, const flute_file_t *f, int64_t seq )
 {
   int j;
 
@@ -2654,7 +3647,7 @@ nip_rep_late ( const nip_rep_t *rp, const flute_file_t *f, uint64_t seq )
  * files again does). While the service plays: what the tables list at the
  * start comes in any order */
 static int
-nip_rep_back ( const nip_t *n, nip_rep_t *rp, const flute_file_t *f, uint64_t seq, uint64_t step )
+nip_rep_back ( const nip_t *n, nip_rep_t *rp, const flute_file_t *f, int64_t seq, int64_t step )
 {
   const int last = rp->media.nsegments - 1;
 
@@ -2667,11 +3660,12 @@ nip_rep_back ( const nip_t *n, nip_rep_t *rp, const flute_file_t *f, uint64_t se
   return rp->nback >= (f->toi > rp->file[last].toi ? 2 : 4);
 }
 
-/* the numbers of the presentation began anew, and are at seq now: what its
+/* The numbers of the presentation began anew, and are at seq now: what its
  * representations (all of them: one packager makes them) have from there
- * on is of the time before */
+ * on is of the time before. The next segment of each one is passed on
+ * as the first one after that. */
 static void
-nip_rep_trim ( nip_master_t *m, uint64_t seq )
+nip_rep_trim ( nip_master_t *m, int64_t seq )
 {
   nip_rep_t *rp;
   int k;
@@ -2683,6 +3677,7 @@ nip_rep_trim ( nip_master_t *m, uint64_t seq )
       rp->media.nsegments--;
     rp->nback = 0;
     rp->npast = rp->pastpos = 0;
+    rp->anew = 1;
   }
 }
 
@@ -2698,15 +3693,18 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
   nip_rep_t *rp;
   hls_media_t *md;
   const dash_rep_t *r;
-  struct nip_rep_file *past = NULL;
+  nip_id_t *past = NULL;
+  nip_id_t id;
   char url[HLS_URL];
   uint64_t num;
-  uint64_t step;
+  int64_t seq;
+  int64_t step;
   int anew = 0;
   int i;
   int k;
   int j;
 
+  nip_id_of(&id, f);
   for (i = 0; i < n->nmasters; i++) {
     m = &n->masters[i];
     for (k = 0; m->dash != NULL && k < m->dash->nreps; k++) {
@@ -2721,64 +3719,72 @@ nip_dash_segment ( nip_t *n, const flute_file_t *f )
       step = 1;
       if (r->by_time) {
         num = dash_us(r, num);
-        step = dash_ms(r) ? dash_ms(r) * (uint64_t)1500 : 10000000;
+        step = dash_ms(r) ? dash_ms(r) * INT64_C(1500) : 10000000;
       }
+      seq = (int64_t)(num & (uint64_t)HLS_NUMBER);
       if (md->by_time != r->by_time) {          /* (the MPD names them another way now) */
         md->nsegments = 0;
         md->by_time = r->by_time;
         rp->npast = rp->pastpos = 0;
       }
-      for (j = 0; j < md->nsegments && md->segment[j].seq != num; j++)
+      for (j = 0; j < md->nsegments && md->segment[j].seq != seq; j++)
         ;
       if (j < md->nsegments) {
-        if (!nip_rep_other(&rp->file[j], f)) {
-          nip_rep_file(&rp->file[j], f);
+        if (nip_id_same(&rp->file[j], &id) != 0) {
+          rp->file[j] = id;
           return;                               /* (told before: a table lists it again) */
         }
         anew = 1;
         md->nsegments = j;                      /* (it comes in there again) */
-      } else if (md->nsegments > 0 && num < md->segment[md->nsegments - 1].seq) {
-        past = nip_rep_past_find(rp, num);
-        if (past != NULL && nip_rep_same(past, f)) {
-          nip_rep_file(past, f);
+      } else if (md->nsegments > 0 && seq < md->segment[md->nsegments - 1].seq) {
+        past = nip_rep_past_find(rp, seq);
+        if (past != NULL && nip_id_same(past, &id) == 1) {
+          *past = id;
           return;                               /* (older than the list, and a table lists it again) */
         }
-        if (past != NULL && nip_rep_other(past, f)) {
+        if (past != NULL && nip_id_same(past, &id) == 0) {
           anew = 1;
-        } else if (!nip_rep_late(rp, f, num)) {
+        } else if (!nip_rep_late(rp, f, seq)) {
           /* (far behind what it has, or the numbers go on from there) */
-          anew = num + 2 * HLS_SEGMENTS * step < md->segment[0].seq || nip_rep_back(n, rp, f, num, step);
+          anew = seq + 2 * HLS_SEGMENTS * step < md->segment[0].seq || nip_rep_back(n, rp, f, seq, step);
         }
       } else {
         rp->nback = 0;
       }
       if (anew) {
-        nip_rep_trim(m, num + step / 2);
+        nip_rep_trim(m, seq + step / 2);
         past = NULL;
       }
       if (md->nsegments == HLS_SEGMENTS) {
-        if (num < md->segment[0].seq) {
-          nip_rep_file(past != NULL ? past : nip_rep_past_add(rp, num), f);
+        if (seq < md->segment[0].seq) {
+          if (past != NULL)
+            *past = id;
+          else
+            nip_rep_past_add(rp, seq, &id);
           return;
         }
-        *nip_rep_past_add(rp, md->segment[0].seq) = rp->file[0];
+        nip_rep_past_add(rp, md->segment[0].seq, &rp->file[0]);
         memmove(&md->segment[0], &md->segment[1], (HLS_SEGMENTS - 1) * sizeof(md->segment[0]));
         memmove(&rp->file[0], &rp->file[1], (HLS_SEGMENTS - 1) * sizeof(rp->file[0]));
         md->nsegments--;
       }
-      for (j = md->nsegments; j > 0 && md->segment[j - 1].seq > num; j--) {
+      for (j = md->nsegments; j > 0 && md->segment[j - 1].seq > seq; j--) {
         md->segment[j] = md->segment[j - 1];
         rp->file[j] = rp->file[j - 1];
       }
       nip_copy(md->segment[j].url, sizeof(md->segment[j].url), f->location);
-      md->segment[j].seq = num;
+      md->segment[j].seq = seq;
       md->segment[j].ms = dash_ms(r);
-      nip_rep_file(&rp->file[j], f);
+      rp->file[j] = id;
       md->nsegments++;
       nip_copy(md->map, sizeof(md->map), r->init);
-      md->encrypted = m->dash->encrypted;
+      /* (an MPD says this for all of its segments) */
+      for (j = 0; j < md->nsegments; j++)
+        md->segment[j].encrypted = m->dash->encrypted;
       if ((s = nip_session(n, f->group, f->port, 1)) == NULL)
         return;
+      anew = rp->anew;
+      rp->anew = 0;
       nip_rep_url(m, r, url, sizeof(url));
       nip_media(n, s, url, md, 1, anew);
       return;
@@ -2804,6 +3810,7 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
     /* a master: of a presentation, whose media playlists may come elsewhere */
     if ((m = nip_master(n, f->location, 1)) == NULL)
       return;
+    m->since = NIP_NOW(n);
     hls_master(txt, len, f->location, &m->master);
     if (n->port != 0)
       nip_choose(n);
@@ -2816,13 +3823,133 @@ nip_playlist ( nip_t *n, const flute_file_t *f, const char *txt, size_t len )
   free(md);
 }
 
+/* makes a stream of the service what an initialisation segment says of it
+ * (t, whose parameter sets belong to the stream from then on; codec 0: none
+ * that is known) */
+static void
+nip_track_is ( nip_track_t *to, const mp4_track_t *t )
+{
+  mp4_track_clear(&to->mp4);
+  to->mp4 = *t;
+  to->have_init = t->codec != 0;
+  /* (receivers go by this ID, not by the type in the PMT) */
+  to->pes.stream_id = t->codec == MP4_AAC ? 0xc0 : 0xe0;
+}
+
+/* An initialisation segment: that of the variant (k 0) or of its audio
+ * rendition (k 1). That of a variant may have two tracks, the picture and the
+ * sound; the sound counts if the variant has no rendition of its own for it.
+ * If it has no picture that is known, the service is the sound alone. What is
+ * not known is remembered for the playlist: another rendition may be better,
+ * or another variant as long as the service has not started. */
+static void
+nip_init_read ( nip_t *n, int k, const char *location, const uint8_t *d, size_t len )
+{
+  const char *name = n->name[0] ? n->name : "service";
+  mp4_track_t t[2];
+  const int has = mp4_init(d, len, t);
+  const int own = n->trk[1].list.url[0] != '\0';
+  int rank;
+
+  if (k == 1) {
+    nip_track_is(&n->trk[1], &t[1]);
+    mp4_track_clear(&t[0]);
+    if ((has & MP4_AUDIO) || !nip_unreadable(n, n->trk[1].list.url, 0))
+      return;
+    nip_sound(n);
+    nip_log(n, 4, "nip: %s: nothing known in the initialisation segment %s of its sound: %s", name, location,
+            n->trk[1].list.url[0] ? "another rendition is taken" : "there is no other rendition");
+    if (n->trk[1].list.url[0] == '\0')
+      nip_sound_within(n);
+    else
+      flute_ask_again(n->flute);
+    return;
+  }
+  if (has & MP4_VIDEO) {
+    nip_track_is(&n->trk[0], &t[0]);
+    if (own)
+      mp4_track_clear(&t[1]);
+    else
+      nip_track_is(&n->trk[1], &t[1]);
+    rank = !own && (has & MP4_AUDIO_UNKNOWN) && !(has & MP4_AUDIO) ? 2 : 3;
+  } else {
+    nip_track_is(&n->trk[0], &t[1]);
+    if (own)
+      mp4_track_clear(&t[0]);
+    else
+      nip_track_is(&n->trk[1], &t[0]);
+    rank = !(has & MP4_AUDIO) ? 0 : (has & MP4_VIDEO_UNKNOWN) ? 1 : 3;
+  }
+  if (!nip_unreadable(n, n->trk[0].list.url, rank))
+    return;
+  if (rank == 0)
+    nip_log(n, 4, "nip: %s: nothing known in the initialisation segment %s", name, location);
+  else if (rank == 1)
+    nip_log(n, 4, "nip: %s: its picture is of a kind that is not known: the sound goes out alone", name);
+  else if (rank == 2)
+    nip_log(n, 4, "nip: %s: its sound is of a kind that is not known: the picture goes out alone", name);
+  if (rank < 3 && !n->started)
+    nip_choose(n);
+}
+
+/* A segment came whole: it waits for its turn. One that went out, or
+ * that waits already, may come again as another object. Another file with the
+ * name of one that waits takes its place. */
+static void
+nip_segment ( nip_t *n, const flute_file_t *f, const uint8_t *data, size_t len )
+{
+  nip_done_t *done = nip_done(n, f->location);
+  const uint32_t sum = nip_sum(data, len);
+  nip_pending_t *p;
+  nip_id_t id;
+  size_t held = 0;
+  int j;
+
+  nip_id_of(&id, f);
+  if (done != NULL && done->sum == sum) {
+    done->id = id;
+    return;
+  }
+  if ((j = nip_pending_find(n, f->location)) >= 0) {
+    if (n->pending[j].sum == sum) {
+      n->pending[j].id = id;
+      return;
+    }
+    nip_pending_drop(n, j);
+  }
+  /* (the segments that wait are limited in number and in bytes: one that no
+   * playlist has goes first, else the one that came first) */
+  for (j = 0; j < n->npending; j++)
+    held += n->pending[j].len;
+  while (n->npending > 0 && (n->npending == NIP_PENDING || held + len > NIP_PENDING_BYTES)) {
+    for (j = 0; j < n->npending && nip_turn(n, j) > 0; j++)
+      ;
+    if (j == n->npending)
+      j = 0;
+    held -= n->pending[j].len;
+    nip_pending_drop(n, j);
+  }
+  p = &n->pending[n->npending];
+  if ((p->data = malloc(len ? len : 1)) == NULL)
+    return;
+  memcpy(p->data, data, len);
+  p->len = len;
+  p->since = NIP_NOW(n);
+  p->id = id;
+  p->sum = sum;
+  p->again = done != NULL;
+  nip_copy(p->url, sizeof(p->url), f->location);
+  n->npending++;
+  nip_emit(n);
+}
+
 static void
 nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len )
 {
   nip_t *n = opaque;
-  nip_pending_t *p;
-  size_t held = 0;
-  int j;
+  nip_track_t *t;
+  uint32_t sum;
+  int k;
 
   switch (NIP_KIND(f->tag)) {
   case NIP_F_PLAYLIST:
@@ -2834,35 +3961,23 @@ nip_file ( void *opaque, const flute_file_t *f, const uint8_t *data, size_t len 
       nip_names(n);
     break;
   case NIP_F_SEGMENT:
-    /* (no more than so many wait, and so many bytes: the one that came
-     * first goes) */
-    for (j = 0; j < n->npending; j++)
-      held += n->pending[j].len;
-    while (n->npending > 0 && (n->npending == NIP_PENDING || held + len > NIP_PENDING_BYTES)) {
-      held -= n->pending[0].len;
-      n->st.lost++;
-      nip_pending_drop(n, 0);
-    }
-    p = &n->pending[n->npending];
-    if ((p->data = malloc(len ? len : 1)) == NULL)
-      break;
-    memcpy(p->data, data, len);
-    p->len = len;
-    p->since = NIP_NOW(n);
-    nip_copy(p->url, sizeof(p->url), f->location);
-    n->npending++;
-    nip_emit(n);
+    nip_segment(n, f, data, len);
     break;
   case NIP_F_INIT:
-  case NIP_F_INIT2:
-    {
-      nip_track_t *t = &n->trk[NIP_KIND(f->tag) == NIP_F_INIT2];
-      mp4_track_clear(&t->mp4);
-      t->have_init = mp4_init(data, len, &t->mp4);
-      if (!t->have_init)
-        nip_log(n, 4, "nip: nothing known in the initialisation segment %s", f->location);
-      nip_emit(n);
+    /* (both streams of the service may have the same one) */
+    sum = nip_sum(data, len);
+    for (k = 0; k < 2; k++) {
+      t = &n->trk[k];
+      if (!nip_same(t->init_url, f->location))
+        continue;
+      nip_id_of(&t->init_id, f);
+      t->init_next = 0;
+      if (t->init_sum == sum)
+        continue;
+      t->init_sum = sum;
+      nip_init_read(n, k, f->location, data, len);
     }
+    nip_emit(n);
     break;
   case NIP_F_SIF:
     nip_sif(n, (const char *)data, len);
@@ -2900,27 +4015,33 @@ static int
 nip_piece ( void *opaque, const flute_file_t *f, uint64_t offset, const uint8_t *data, size_t len )
 {
   nip_t *n = opaque;
+  nip_guide_doc_t *doc = NULL;
   int i;
 
-  for (i = 0; i < n->ndocs; i++)
+  for (i = 0; i < n->ndocs && doc == NULL; i++)
     if (nip_same(n->doc[i].file, f->location) && (n->doc[i].length == f->length || n->doc[i].length == 0) &&
-        !strcmp(n->doc[i].md5, f->md5))
-      break;
-  if (i == n->ndocs || f->length > NIP_STORE_FILE)
-    return 1;                   /* no document of the guide any more */
-  n->doc[i].length = f->length;
-  if (nip_store_piece(n->doc[i].file, n->doc[i].md5, f->length, f->symbol, offset, data, len) != 1) {
+        !strncmp(n->doc[i].md5, f->md5, sizeof(n->doc[i].md5) - 1))
+      doc = &n->doc[i];
+  if (doc == NULL || doc->former)
+    return 1;                   /* no longer a document of the guide, or an old edition */
+  if (f->length > NIP_STORE_FILE) {
+    nip_guide_more(n, "bytes");
+    return 1;
+  }
+  doc->length = f->length;
+  doc->listed = NIP_NOW(n);
+  if (nip_store_piece(doc->file, doc->md5, f->length, f->symbol, offset, data, len) != 1) {
     /* (how far it is, for the log: a round of its carousel takes long) */
-    if ((++n->doc[i].pieces & 0x3f) == 0) {
-      const int tenth = nip_store_have(n->doc[i].file, n->doc[i].md5, f->length) / 100;
-      if (tenth > n->doc[i].told) {
-        n->doc[i].told = tenth;
-        nip_log(n, 7, "nip: %d %% of the guide %s", tenth * 10, nip_tail(n->doc[i].file));
+    if ((++doc->pieces & 0x3f) == 0) {
+      const int tenth = nip_store_have(doc->file, doc->md5, f->length) / 100;
+      if (tenth > doc->told) {
+        doc->told = tenth;
+        nip_log(n, 7, "nip: %d %% of the guide %s", tenth * 10, nip_tail(doc->file));
       }
     }
     return 0;
   }
-  nip_guide_try(n, &n->doc[i]);
+  doc->whole = 1;
   return 1;
 }
 
@@ -2969,7 +4090,8 @@ nip_create ( const nip_ops_t *ops, void *opaque, uint32_t group, uint16_t port )
   n->group = group;
   n->port = port;
   n->master = -1;
-  n->alt_now = -1;
+  nip_list_set(&n->trk[0].list, "");
+  nip_list_set(&n->trk[1].list, "");
   n->trk[0].pes.pid = NIP_PID_VIDEO;
   n->trk[0].pes.stream_id = 0xe0;
   n->trk[1].pes.pid = NIP_PID_AUDIO;
@@ -2987,7 +4109,6 @@ void
 nip_destroy ( nip_t *n )
 {
   int i;
-  int j;
 
   if (n == NULL)
     return;
@@ -2996,17 +4117,16 @@ nip_destroy ( nip_t *n )
     free(n->pending[i].data);
   mp4_track_clear(&n->trk[0].mp4);
   mp4_track_clear(&n->trk[1].mp4);
-  nip_guide_clear(&n->guide);
+  for (i = 0; i < n->ndocs; i++)
+    nip_guide_clear(&n->doc[i].guide);
+  free(n->doc);
   nip_eit_clear(&n->eit);
   free(n->logo);
   free(n->notes);
   free(n->descs);
   free(n->alt);
-  for (i = 0; i < n->nmasters; i++) {
-    free(n->masters[i].dash);
-    for (j = 0; j < DASH_REPS; j++)
-      free(n->masters[i].rep[j]);
-  }
+  for (i = 0; i < n->nmasters; i++)
+    nip_master_clear(&n->masters[i]);
   free(n->masters);
   free(n->au);
   free(n->aubuf);

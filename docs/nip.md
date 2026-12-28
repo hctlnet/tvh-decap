@@ -11,15 +11,28 @@ segments come in, and its address is the group and port of that session:
 
 ## Segments
 
-Segments of a TS go out as they are, by their numbers. MP4 fragments (video
-and audio in segments of their own; H.264, HEVC, AAC) become PES with the
-times of the fragments, in a TS with a PAT and a PMT of its own. Of several
-variants the one with the highest rate is taken: of those that have come by
-the time the first segment goes out. From then on it is kept.
+Segments of a TS go out as they are, by their numbers. MP4 fragments (H.264,
+HEVC, AAC; video and audio in segments of their own, or both in the same
+ones) become PES with the times of the fragments, in a TS with a PAT and a
+PMT of its own. Pictures that are shown in another order than they are
+decoded in have both a presentation time and a decoding time.
 
-A segment goes out when it arrived complete and its playlist lists it. A
-service whose segments are encrypted (`EXT-X-KEY`) is found and reported,
-but not opened.
+Of several variants, the stage takes the one it can make the most of (if there
+are more than 16, only those with the highest rates count). Picture and sound
+together come before the picture alone, and that before the sound alone,
+according to the codecs the master playlist names and to what the
+initialisation segment turned out to hold. Among equal ones it takes the one
+with the highest rate, of those that have come by the time the first segment
+goes out. From then on it keeps that variant, unless the master playlist no
+longer names it and its own playlist stands still while that of another
+variant goes on. The service then goes on with the other one.
+
+A segment goes out when it arrived complete and its playlist lists it. Its
+playlist also says whether it is encrypted: `EXT-X-KEY` applies to the
+segments after it, and `METHOD=NONE` ends that. A service whose segments are
+encrypted is found and reported, but nothing is made of them, as there is no
+key to be had here. When the sender goes back to segments that are not
+encrypted, the service goes on with the first of those.
 
 ## A segment that does not come
 
@@ -35,15 +48,42 @@ on without a gap, only in another picture size for those seconds.
 - The choice is made when a later segment of any variant has arrived (the
   sender is past that number), so it is one segment late. The segment taken
   must start where the one before ended.
+- A service also begins with another variant when that one has two segments
+  and none of the chosen variant has come.
+- The playlists of two variants need not count alike. How far apart their
+  numbers are is learnt from segments of both that start at the same time.
 - The continuity counters of the output are written anew, one per PID, so
   they run on across a change of variant.
 - A number that no variant has is lost: it is counted and reported with what
   became of it, and the continuity counters jump, so that a receiver sees
   the gap. Numbers that jump ahead (no playlist has those in between) are
   one such gap.
-- A presentation that starts anew (its numbers begin again) goes on with the
-  first segment that is there.
-- MP4 fragments have no such replacement yet.
+- A file that does not come whole, or that no playlist lists, is given up
+  after 90,000 datagrams of the stream (half a minute at 24 Mbit/s).
+- MP4 fragments have no such replacement yet: one that does not come is a
+  gap, marked by the continuity counters as well.
+
+If the sound of MP4 fragments has a playlist of its own, its segments are
+matched with those of the picture by their numbers. Where these do not fit,
+because the sender numbers the two separately, the segment that starts with
+the picture is taken, within half of its length.
+
+## A sender that starts anew
+
+A presentation that starts anew goes on with the first segment that is there,
+and with the parameter sets of its new initialisation segment. The numbers of
+its playlist begin again then, but a playlist that ends before the one read
+last may also be an old edition that is sent once more. It is taken for a new
+start when
+
+- it has another name for a number that is known already, or
+- its newest segment never went out, or came once more as another file, or
+- the next edition goes on from it.
+
+This also covers a sender that uses a few file names in turn: a segment is
+identified by its name together with the file that came for it (its TOI and
+its MD5, or its length). A playlist without segments says nothing, and the
+service waits for the next one.
 
 ## Names
 
@@ -64,22 +104,34 @@ these; provider, logo and guide are still those of the service list.
 ## Guide
 
 The content guide (TV-Anytime, named by the content guide manifest of the
-stream) is written as an EIT schedule of the service (PID 0x12, actual TS):
+stream) is written as an EIT schedule of the service (PID 0x12, actual TS).
+It may be one document or many, for example one for each day or group of
+services, and the manifest names them one by one or by their directory:
 
 - the events of its `serviceIDRef`, in each language a programme is
   described in (four at most);
 - with the short and the long synopsis, and the genre where it is of the
   DVB scheme (`urn:dvb:metadata:cs:ContentSubject`, the two nibbles of the
   content descriptor);
-- events of a programme the document does not describe are left out;
+- events of a programme its document does not describe, or that has no title
+  there, are left out;
+- where events of two documents overlap, the one from the newer document
+  counts;
 - the schedule starts today (UTC; its first segment is the first three hours
   of today, as TS 101 211 has it). Events that ended before are left out,
   and the sections are made anew when the day changes.
 
-The guide is one large file in a slow carousel (20 minutes a round where it
-was measured). It is put together from its symbols across all receivers of
-the plugin in the process, also beyond the life of one of them, and once it
-is complete it serves every service of the stream at once.
+The guide is large, and its carousel is slow (20 minutes a round where it was
+measured). Its documents are put together from their symbols across all
+receivers of the plugin in the process, also beyond the life of one of them,
+and once one is complete it serves every service of the stream at once. When
+the sender exchanges the guide, the old edition stays until something of the
+new one was read. A document that came whole and cannot be read (parts of two
+editions under one name) is collected anew.
+
+Up to 256 documents of 16 MiB each are kept, 64 MiB of them at most for all
+receivers. A document that has to wait gets room as soon as another one is no
+longer used. One that nobody asked for in a day is dropped.
 
 ## Logo
 
@@ -109,7 +161,8 @@ done so when a table lists another file for a segment that was listed
 already (by its Content-MD5, else its length), when a number is far behind
 all that are known, or when segments before the newest one come one after
 the other: two whose files are younger than that of the newest one, four
-otherwise. The segments until then are lost.
+otherwise. The segments until then are lost. Any representation of the MPD
+can show this, not only the one the service plays.
 
 A table that lists old segments again is not a restart. The list of a
 representation keeps 64 segments, and the 128 before them are remembered by
@@ -189,6 +242,11 @@ section); that a segment is missing, the playlist tells.
 - Of DASH, the first period and segment templates only (no SegmentList, no
   SegmentBase); no subtitles (of HLS or of DASH).
 - No FLUTE session with a FEC code.
+- Sound in transport stream segments of its own (an audio rendition of HLS)
+  is not put into the transport stream of the picture. The log says so.
+- Of MP4 fragments, no codecs other than H.264, HEVC and AAC. A service with
+  another audio codec goes out without sound, and one with another video codec
+  as a radio service.
 - A service whose list entry names another manifest than the one that is
   sent is not linked to that entry (no logo, no guide).
 
@@ -196,7 +254,13 @@ section); that a segment is missing, the playlist tells.
 
 `plugins/nip` needs zlib (for a FLUTE content encoding) and nothing else. Its
 parts stand on their own: `flute.c` the receiver, `hls.c` the playlists,
-`dash.c` the MPD,
-`mp4.c` the fragments, `guide.c` TV-Anytime and the EIT, `nipstore.c` the
-files kept for all receivers. `test/mknip.py` makes a small stream of all of
-that for the tests.
+`dash.c` the MPD, `mp4.c` the fragments, `guide.c` TV-Anytime and the EIT,
+`nipstore.c` the files kept for all receivers.
+
+For the tests, `test/mknip.py` makes a small stream of all of that and
+`test/mknipcase.py` streams with one irregularity each: a sender that starts
+anew in the middle, an empty playlist, segments that are encrypted for a
+while, a guide in many documents. Both are built from `test/niplib.py`, which
+sends files by FLUTE and makes TS segments and MP4 fragments.
+`test/nip-parts.c` checks the reader of the fragments, the file store and the
+playlists by themselves.

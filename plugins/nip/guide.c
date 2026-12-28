@@ -205,13 +205,32 @@ guide_raw_by_crid ( const void *a, const void *b )
   return strcmp(((const guide_raw_t *)a)->crid, ((const guide_raw_t *)b)->crid);
 }
 
+/* whether it is known what a programme is called */
+static int
+guide_titled ( const nip_prog_t *p )
+{
+  int i;
+
+  for (i = 0; i < p->nt; i++)
+    if (p->t[i].title != NULL)
+      return 1;
+  return 0;
+}
+
+/* (of two that start together the one with a title comes first) */
 static int
 guide_ev_by_start ( const void *a, const void *b )
 {
-  const int64_t x = ((const nip_event_t *)a)->start;
-  const int64_t y = ((const nip_event_t *)b)->start;
+  const nip_event_t *x = a;
+  const nip_event_t *y = b;
+  const int tx = guide_titled(x->prog);
+  const int ty = guide_titled(y->prog);
 
-  return x < y ? -1 : x > y;
+  if (x->start != y->start)
+    return x->start < y->start ? -1 : 1;
+  if (tx != ty)
+    return tx ? -1 : 1;
+  return x->prog < y->prog ? -1 : x->prog > y->prog;
 }
 
 static int
@@ -352,8 +371,14 @@ guide_prog_clear ( nip_prog_t *p )
   }
 }
 
+static size_t
+guide_size ( const char *s )
+{
+  return s != NULL ? strlen(s) + 1 : 0;
+}
+
 int
-nip_guide_add ( nip_guide_t *g, const char *xml, size_t len, const char *service )
+nip_guide_read ( nip_guide_t *g, const char *xml, size_t len, const char *service )
 {
   xml_span_t doc = { xml, xml + len };
   xml_span_t table;
@@ -364,16 +389,11 @@ nip_guide_add ( nip_guide_t *g, const char *xml, size_t len, const char *service
   xml_span_t ptag;
   xml_span_t pbody;
   guide_raw_t *raw = NULL;
-  nip_prog_t *prog;
-  nip_event_t *nev;
   char ref[256];
   char crid[256];
   char v[64];
   int nraw = 0;
   int cap = 0;
-  int added = 0;
-  int base = g->nprog;
-  int nprog = 0;
   int i;
   int j;
   int64_t start;
@@ -415,36 +435,21 @@ nip_guide_add ( nip_guide_t *g, const char *xml, size_t len, const char *service
 
   /* their programmes: each once, in the order of the ids */
   qsort(raw, (size_t)nraw, sizeof(*raw), guide_raw_by_crid);
-  if ((prog = realloc(g->prog, sizeof(*prog) * (size_t)(base + nraw))) == NULL)
+  g->prog = calloc((size_t)nraw, sizeof(*g->prog));
+  g->ev = calloc((size_t)nraw, sizeof(*g->ev));
+  if (g->prog == NULL || g->ev == NULL)
     goto nomem;
-  g->prog = prog;
-  if ((nev = realloc(g->ev, sizeof(*nev) * (size_t)(g->nev + nraw))) == NULL)
-    goto nomem;
-  g->ev = nev;
   for (i = 0; i < nraw; i++) {
-    if (nprog == 0 || strcmp(raw[i].crid, prog[base + nprog - 1].crid)) {
-      memset(&prog[base + nprog], 0, sizeof(*prog));
-      prog[base + nprog].crid = raw[i].crid;
-      nprog++;
-    } else {
+    if (g->nprog == 0 || strcmp(raw[i].crid, g->prog[g->nprog - 1].crid))
+      g->prog[g->nprog++].crid = raw[i].crid;
+    else
       free(raw[i].crid);
-    }
-    raw[i].crid = NULL;
-    /* (an event of a start that is there already: told twice) */
-    for (j = 0; j < g->nev; j++)
-      if (g->ev[j].start == raw[i].start)
-        break;
-    if (j < g->nev)
-      continue;
-    g->ev[g->nev].start = raw[i].start;
-    g->ev[g->nev].duration = raw[i].duration;
-    g->ev[g->nev].prog = base + nprog - 1;
-    g->nev++;
-    added++;
+    g->ev[i].start = raw[i].start;
+    g->ev[i].duration = raw[i].duration;
+    g->ev[i].prog = &g->prog[g->nprog - 1];
   }
-  g->nprog = base + nprog;
+  g->nev = nraw;
   free(raw);
-  qsort(g->ev, (size_t)g->nev, sizeof(*g->ev), guide_ev_by_start);
 
   /* what the programmes are */
   doc.p = xml;
@@ -453,15 +458,32 @@ nip_guide_add ( nip_guide_t *g, const char *xml, size_t len, const char *service
     while (xml_next(&table, "ProgramInformation", &ptag, &pbody)) {
       if (!xml_attr(ptag, "programId", crid, sizeof(crid)))
         continue;
-      if ((i = guide_prog_find(g->prog + base, nprog, crid)) >= 0)
-        guide_prog_fill(&g->prog[base + i], pbody);
+      if ((i = guide_prog_find(g->prog, g->nprog, crid)) >= 0)
+        guide_prog_fill(&g->prog[i], pbody);
     }
-  return added;
+
+  /* in the order of their start; of two with the same start (told twice)
+   * the first one counts */
+  qsort(g->ev, (size_t)g->nev, sizeof(*g->ev), guide_ev_by_start);
+  for (i = 1, j = 1; i < g->nev; i++)
+    if (g->ev[i].start != g->ev[j - 1].start)
+      g->ev[j++] = g->ev[i];
+  g->nev = j;
+  g->bytes = (size_t)nraw * (sizeof(*g->ev) + sizeof(*g->prog));
+  for (i = 0; i < g->nprog; i++) {
+    const nip_prog_t *p = &g->prog[i];
+    g->bytes += guide_size(p->crid);
+    for (j = 0; j < p->nt; j++)
+      g->bytes += guide_size(p->t[j].title) + guide_size(p->t[j].second) +
+                  guide_size(p->t[j].brief) + guide_size(p->t[j].text);
+  }
+  return g->nev;
 
 nomem:
   for (i = 0; i < nraw; i++)
     free(raw[i].crid);
   free(raw);
+  nip_guide_clear(g);
   return -1;
 }
 
@@ -475,6 +497,59 @@ nip_guide_clear ( nip_guide_t *g )
   free(g->prog);
   free(g->ev);
   memset(g, 0, sizeof(*g));
+}
+
+/* **************************************************************************
+ * All documents
+ * *************************************************************************/
+
+int
+nip_schedule_add ( nip_schedule_t *s, const nip_guide_t *g, int64_t today )
+{
+  nip_event_t *ev;
+  const nip_event_t *e;
+  int64_t before = INT64_MIN;   /* of the events in s: the start of the last one that starts no later ... */
+  int64_t until = INT64_MIN;    /* ... and the latest end of those up to it */
+  int64_t end;
+  int n = 0;
+  int i = 0;
+  int j;
+
+  if (g->nev == 0)
+    return 1;
+  if ((ev = malloc(sizeof(*ev) * ((size_t)s->nev + (size_t)g->nev))) == NULL)
+    return 0;
+  for (j = 0; j < g->nev; j++) {
+    e = &g->ev[j];
+    end = e->start + (int64_t)e->duration;
+    if (end <= today * 86400)
+      continue;
+    if (!guide_titled(e->prog)) {
+      s->untold++;
+      continue;
+    }
+    for (; i < s->nev && s->ev[i].start <= e->start; i++) {
+      before = s->ev[i].start;
+      if (before + (int64_t)s->ev[i].duration > until)
+        until = before + (int64_t)s->ev[i].duration;
+      ev[n++] = s->ev[i];
+    }
+    if (before != e->start && until <= e->start && (i == s->nev || s->ev[i].start >= end))
+      ev[n++] = *e;
+  }
+  for (; i < s->nev; i++)
+    ev[n++] = s->ev[i];
+  free(s->ev);
+  s->ev = ev;
+  s->nev = n;
+  return 1;
+}
+
+void
+nip_schedule_clear ( nip_schedule_t *s )
+{
+  free(s->ev);
+  memset(s, 0, sizeof(*s));
 }
 
 /* **************************************************************************
@@ -665,7 +740,7 @@ nip_eit_clear ( nip_eit_t *e )
 }
 
 int
-nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid, int64_t today,
+nip_eit_build ( const nip_schedule_t *s, uint16_t sid, uint16_t tsid, uint16_t onid, int64_t today,
                 nip_eit_t *e )
 {
   eit_sec_t *secs = NULL;
@@ -676,7 +751,7 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
   uint8_t last_in_seg[EIT_TABLES][32];
   uint32_t crc = 0xffffffffu;
   uint16_t id;
-  uint16_t prev_id = 0;
+  int prev_id = -1;
   int64_t day0;
   int64_t day;
   int64_t start;
@@ -699,7 +774,8 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
   nip_eit_clear(e);
   e->sum = sum_before;
   e->version = version_before;
-  if (g->nev == 0)
+  e->untold = s->untold;
+  if (s->nev == 0)
     return 1;
   if ((evbuf = malloc(EIT_EVENT_MAX + 4096)) == NULL)
     return 0;
@@ -728,8 +804,8 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
   /* every three hours from today on have a segment of eight sections; one
    * without events has an empty section */
   EIT_OPEN();
-  for (i = 0; i < g->nev; i++) {
-    const nip_event_t *ev = &g->ev[i];
+  for (i = 0; i < s->nev; i++) {
+    const nip_event_t *ev = &s->ev[i];
     /* (one that ended before today is past; one that began before and
      * goes on is in the first segment) */
     if (ev->start + (int64_t)ev->duration <= day0 * 86400)
@@ -737,7 +813,7 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
     start = ev->start < day0 * 86400 ? day0 * 86400 : ev->start;
     day = start / 86400 - day0;
     if (day >= EIT_TABLES * 4) {
-      e->dropped += g->nev - i;
+      e->dropped += s->nev - i;
       break;
     }
     t = (int)(day / 4);
@@ -753,15 +829,15 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
     /* (the id: the minute it starts in, which stays when the guide is sent
      * anew; two of a service do not start in one) */
     id = (uint16_t)(ev->start / 60);
-    if (i > 0 && id == prev_id)
+    if (id == prev_id)
       id++;
-    prev_id = id;
-    l = eit_event(evbuf, ev, &g->prog[ev->prog], id, 0);
+    l = eit_event(evbuf, ev, ev->prog, id, 0);
     if (l == 0) {
       /* (an event the guide says nothing of but its time is left out) */
       e->untold++;
       continue;
     }
+    prev_id = id;
     if (cur->evlen + l > EIT_EVENTS) {
       if (idx < 7) {
         idx++;
@@ -769,7 +845,7 @@ nip_eit_build ( const nip_guide_t *g, uint16_t sid, uint16_t tsid, uint16_t onid
       } else {
         /* the last section of its three hours: without the long text, or
          * not at all */
-        l = eit_event(evbuf, ev, &g->prog[ev->prog], id, 1);
+        l = eit_event(evbuf, ev, ev->prog, id, 1);
         if (cur->evlen + l > EIT_EVENTS) {
           e->dropped++;
           continue;
