@@ -950,10 +950,10 @@ ext_feed ( void *inst, const decap_unit_t *u )
   }
 }
 
-/* datagrams of its group in, TS packets out; the datagrams that reached no
- * command - none ran, or it did not read fast enough (lost here, not before
- * the stage); the times the packets of the command were found again after
- * bytes that were none */
+/* in: the datagrams of its group; out: TS packets; errors: the datagrams that
+ * reached no command, because none ran or it did not read fast enough (they
+ * are lost here, not before the stage); resyncs: the times the packets of the
+ * command were found again after bytes that were no packets */
 static int
 ext_stats ( void *inst, decap_stats_t *st )
 {
@@ -961,8 +961,8 @@ ext_stats ( void *inst, decap_stats_t *st )
 
   st->in = t->datagrams;
   st->out = t->packets;
-  st->lost = t->lost + t->dropped;
-  st->errors = 0;
+  st->lost = 0;
+  st->errors = t->lost + t->dropped;
   st->resyncs = t->resyncs;
   return 0;
 }

@@ -224,15 +224,17 @@ typedef struct decap_signal {
 } decap_signal_t;
 
 /* What an instance counted, from open() on, in units of its own - its input
- * and output, a frame, a section, a datagram, a packet (each stage says
- * which: the table in the README). The counters never go back */
+ * and output, a frame, a section, a datagram, a packet (docs/interface.md
+ * says which it is for each stage). The counters never go back */
 typedef struct decap_stats {
   uint64_t in;            /* units it took */
   uint64_t out;           /* units it gave */
   uint64_t lost;          /* units it knows were lost before it (a counter of
-                           * its input jumped) */
-  uint64_t errors;        /* units it dropped as broken (a CRC, a checksum, a
-                           * length that does not fit) */
+                           * its input jumped). A host may take this as a
+                           * measure of the reception */
+  uint64_t errors;        /* units it dropped itself: broken ones (a CRC, a
+                           * checksum, a length that does not fit), and those
+                           * it could not hand on */
   uint64_t resyncs;       /* times it lost its framing and found it again */
 } decap_stats_t;
 
@@ -321,6 +323,10 @@ typedef struct decap_stage {
 
 #define DECAP_MADE_TSID 1   /* the transport stream id (PAT, SDT) */
 #define DECAP_MADE_ONID 2   /* the original network id (SDT) */
+#define DECAP_MADE_NOTHING 4 /* it gives no TS at all: its probe tells the names
+                             * of other streams (DECAP_FOUND_NAME), and open()
+                             * takes no address. A host does not offer it for
+                             * a chain */
 
 /* a stage built before a field was there does not have it: its size says */
 #define DECAP_STAGE_HAS(s, field) \

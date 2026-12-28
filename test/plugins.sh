@@ -19,6 +19,7 @@ starts() { $B/decap-run --plugins $B/plugins --stages 2>/dev/null | awk -v n="$1
 ok "a stage that builds its TS says which ids are its own" "$(own rtp-mpa) / $(own ext)" "TSID ONID / TSID ONID"
 ok "a stage that hands a TS on, or gives none, has none of its own" "$(own udp-ts) / $(own bbf-ts) / $(own mpe)" "none / none / none"
 ok "a stage that starts a program says how long that may take, the others nothing" "$(starts ext) / $(starts mpe) / $(starts rtp-mpa)" "30000 ms / at once / at once"
+ok "a stage that unpacks nothing says so" "$($B/decap-run --plugins $B/plugins --stages 2>/dev/null | grep -c "names only") $($B/decap-run --plugins $B/plugins --stages 2>/dev/null | grep "^sap  *IP -> names only" | wc -l)" "1 1"
 # (the DAB stages are built with libdvbdab only)
 if [ -e $B/plugins/dab.so ]; then
   ok "the DAB stages make up the original network id only" "$(own dab-edi) / $(own dab-eti) / $(own dab-tsni)" "ONID / ONID / ONID"
@@ -161,11 +162,15 @@ ok "stats: ... and udp-ts what came of its group" "$(counted udp-ts $T/groups-ba
 # mpe: a probe decodes the MPE of 256 PIDs at most, whatever the TS starts sections in
 python3 test/mkmpe.py $T/pids.ts 100-399 239.1.2.3 1234 2
 ok "mpe: the probe takes 256 PIDs at most" "$($B/decap-run --probe $T/pids.ts 2>/dev/null | grep -c "^mpe pid=")" "256"
-# DAB: what libdvbdab logs reaches the log of the host (here: broken EDI PF packets)
+# DAB: what libdvbdab logs reaches the log of the host (here: an EDI frame, an AF packet with
+# the TAGs *ptr and deti, whose FIC is all zeros: the CRC of its three blocks is wrong)
 if [ -e $B/plugins/dab.so ]; then
-  python3 test/mkmpe.py $T/pf.ts 500 239.1.2.3 1234 5 5046
-  ok "dab: the aac field is read wherever it is in the address" "$($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=latm;x=1" > /dev/null 2>&1; echo rc=$?) / $($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=xyz" > /dev/null 2>&1; echo rc=$?)" "rc=0 / rc=2"
-  ok "dab: what the library logs goes to the host" "$($B/decap-run --plugins $B/plugins $T/pf.ts mpe pid=500 dab-edi 239.1.2.3:1234 2>&1 >/dev/null | grep -c "^log warning: dvbdab STREAM: PF header parse failed")" "5"
+  python3 test/mkmpe.py $T/fic.ts 500 239.1.2.3 1234 1 "$(python3 -c "
+deti = bytes.fromhex('4000ff400000') + bytes(96)
+tags = b'*ptr' + (64).to_bytes(4, 'big') + b'DETI' + bytes(4) + b'deti' + (8 * len(deti)).to_bytes(4, 'big') + deti
+print((b'AF' + len(tags).to_bytes(4, 'big') + bytes([0, 1, 0x10]) + b'T' + tags).hex())")"
+  ok "dab: the aac field is read wherever it is in the address" "$($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=latm;x=1" > /dev/null 2>&1; echo rc=$?) / $($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi "239.1.2.3:1234;aac=xyz" > /dev/null 2>&1; echo rc=$?)" "rc=0 / rc=2"
+  ok "dab: what the library logs goes to the host" "$($B/decap-run --plugins $B/plugins $T/fic.ts mpe pid=500 dab-edi 239.1.2.3:1234 2>&1 >/dev/null | grep -c "^log warning: dvbdab FIC: FIB CRC fail")" "3"
 fi
 # rtp-mpa: a sender that starts again under its SSRC (the time stamps from 0): a discontinuity at the next PCR
 python3 test/mkrtp.py $T/rtp.ts 500 239.1.2.4 5004 100 50
@@ -232,7 +237,12 @@ ok "stats: rtp-mpa counts a UECP frame that is not whole as an error, none for t
 # sap: the announcements beside the streams name them - a name is told for the PID, group and port of its
 # stream, once, and again when it is another; rtp-mpa names its service as the host tells it
 python3 test/mksap.py $T/sap.ts 600
-ok "sap: an announcement names the stream at its PID, group and port: the session and the information line, one where the other is missing or the same, cut at 64 bytes" "$($B/decap-run --plugins $B/plugins --probe $T/sap.ts 2>/dev/null | grep "sap names" | sed 's/^ *//' | tr '\n' '|')" "sap names \"pid=500 239.1.2.6:5006\": First · Radio One|sap names \"pid=501 239.1.2.7:5007\": Second é|sap names \"pid=500 239.1.2.6:5006\": First · Radio Uno|sap names \"pid=504 239.1.2.11:5011\": Same|sap names \"pid=505 239.1.2.12:5012\": $(printf 'S%.0s' $(seq 40)) · $(printf 'I%.0s' $(seq 20))|"
+named() { $B/decap-run --plugins $B/plugins --probe $T/sap.ts 2>/dev/null | sed -n "s/^ *sap names \"pid=\($1\) /\1 /p" | tr '\n' '|'; }
+ok "sap: an announcement names the stream at its PID, group and port: the session and the information line, one where the other is missing or the same, cut at 64 bytes" "$(named '50[01245]')" "500 239.1.2.6:5006\": First · Radio One|501 239.1.2.7:5007\": Second é|500 239.1.2.6:5006\": First · Radio Uno|504 239.1.2.11:5011\": Same|505 239.1.2.12:5012\": $(printf 'S%.0s' $(seq 40)) · $(printf 'I%.0s' $(seq 20))|"
+ok "sap: a name in ISO-8859-1 is told in UTF-8 when the description says so; otherwise a question mark replaces each byte that is not UTF-8" "$(named '50[67]')" "506 239.1.2.13:5013\": Rádio Montanhã|507 239.1.2.14:5014\": R?dio Montanh?|"
+ok "sap: a session of several streams names its group, and the stream that is the only one of its kind" "$(named '503\|508')" "503 239.1.2.10\": Two|508 239.1.2.15:5022\": Picture|508 239.1.2.15:5020\": Picture|508 239.1.2.15\": Picture|"
+ok "sap: a session with sound in Opus alone names its group, too; the first session at a group does, whatever comes later" "$(named 509)" "509 239.1.2.16:5024\": Sound|509 239.1.2.16\": Sound|509 239.1.2.16:5026\": Beside|"
+ok "sap: a session without a name is told by its information line, one at two groups names neither of them" "$(named '51[01]')" "510 239.1.2.17:5030\": By its line|511 239.1.2.19:5034\": Apart|511 239.1.2.18:5032\": Apart|"
 ok "sap: nothing is made of the announcements themselves" "$($B/decap-run --plugins $B/plugins --probe $T/sap.ts 2>/dev/null | grep -c "sap [0-9]")" "0"
 sdtname() { $B/decap-run --plugins $B/plugins "$@" $T/aac.ts mpe pid=500 rtp-mpa 239.1.2.6:5006 2>/dev/null | python3 test/tsinfo.py /dev/stdin sdt | sed "s/.* name //"; }
 ok "rtp-mpa: the service is called as the host says the mux calls the stream, else by its group and port" "$(sdtname --info "name=Radio Uno") / $(sdtname --info "name=Radio É") / $(sdtname)" "'Radio Uno' / 'Radio É' / '239.1.2.6:5006'"
@@ -368,7 +378,7 @@ printf '#!/bin/sh\nexec sleep 30\n' > $T/ext/deaf; chmod 755 $T/ext/deaf
 python3 test/mkmpe.py $T/many.ts 500 239.1.2.3 1234 8000 a55a
 $X $T/many.ts mpe pid=500 ext "239.1.2.3:1234;cmd=deaf" 2> $T/deaf.err > /dev/null
 ok "ext: the datagrams a command did not take are told" "$(grep -c "ext deaf 239.1.2.3:1234 - [0-9]* datagrams left out" $T/deaf.err)" "1"
-ok "stats: ... and counted as lost, as many" "$(told ext $T/deaf.err)" "8000 in, 0 out, $(grep -o "[0-9]* datagrams left out" $T/deaf.err | cut -d' ' -f1) lost, 0 errors, 0 resyncs"
+ok "stats: ... and counted as errors, the same number: they were received" "$(told ext $T/deaf.err)" "8000 in, 0 out, 0 lost, $(grep -o "[0-9]* datagrams left out" $T/deaf.err | cut -d' ' -f1) errors, 0 resyncs"
 # the formats: MicroMPX the stage knows by itself; without its command a format is told only; its provider
 python3 test/mkmpe.py $T/mpx.ts 500 239.1.2.3 1234 20 03000000000000007f80
 python3 test/mkmpe.py $T/nompx.ts 500 239.1.2.3 1234 20 03000000000000007f81
